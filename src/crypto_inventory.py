@@ -6,9 +6,24 @@ Everything here is a thin GET wrapper — no exports, no config changes.
 Field availability varies across TMOS versions; every accessor treats
 missing/renamed fields as "unknown" rather than raising, and callers should
 be prepared for absent data (see README "Known limitations").
+
+Partition handling: like the sibling f5_aWAF_Policy_Audit tool's
+virtual_server_inventory.py, an unfiltered GET against a `tm/ltm`/`tm/sys`
+collection returns objects across every partition the authenticated
+account can see in one call — TMOS does not scope collection GETs to a
+single "current partition" the way the tmsh shell does. Virtual servers,
+client-ssl/server-ssl profiles, and certificates configured in any
+partition (not just /Common) are therefore already included without extra
+per-partition requests. What this module adds on top of that is (a) an
+optional client-side `partitions` allowlist (mirroring the sibling tool's
+`partitions` filter) so a caller can scope a run to a subset, and (b) a
+discovered-partition list plus a coverage cross-check so a run can report
+which partitions were actually observed with SSL-related objects — surfacing
+rather than silently hiding the case where an account's Partition Access
+role restricts visibility to less than "All Partitions".
 """
 from dataclasses import dataclass, field
-from typing import Dict, List
+from typing import Dict, Iterable, List, Optional
 
 from .bigip_client import BigIPClient
 from .utils import get_logger
@@ -21,37 +36,73 @@ CIPHER_RULE_PATH = "/mgmt/tm/ltm/cipher/rule"
 CIPHER_GROUP_PATH = "/mgmt/tm/ltm/cipher/group"
 SSL_CERT_PATH = "/mgmt/tm/sys/file/ssl-cert"
 VIRTUAL_PATH = "/mgmt/tm/ltm/virtual"
+PARTITION_PATH = "/mgmt/tm/sys/partition"
 
 
-def discover_client_ssl_profiles(client: BigIPClient) -> List[Dict]:
-    """All client-ssl (termination) profiles, every partition."""
-    profiles = client.get_all(CLIENT_SSL_PATH)
+def _partition_of(item: Dict) -> str:
+    return str(item.get("partition") or "Common")
+
+
+def _filter_by_partition(items: List[Dict], partition_filter: Optional[Iterable[str]]) -> List[Dict]:
+    """Client-side partition allowlist filter — pass-through when None/empty."""
+    if not partition_filter:
+        return items
+    allowed = {str(p).strip() for p in partition_filter if str(p).strip()}
+    if not allowed:
+        return items
+    return [item for item in items if _partition_of(item) in allowed]
+
+
+def discover_partitions(client: BigIPClient) -> List[str]:
+    """
+    Enumerate every partition defined on the device (GET /mgmt/tm/sys/partition).
+
+    Used for coverage reporting/cross-checking and as the default
+    `--partitions` universe, not for per-partition looping — see module
+    docstring for why an unfiltered collection GET already spans
+    partitions. Returns [] (rather than raising) if the endpoint is
+    unreachable for this account's role; callers must treat an empty
+    result as "could not enumerate", not "device has zero partitions".
+    """
+    try:
+        raw = client.get_all(PARTITION_PATH)
+    except Exception as exc:
+        _log.warning("Could not enumerate partitions via %s: %s", PARTITION_PATH, exc)
+        return []
+    names = sorted({str(p.get("name") or "").strip() for p in raw if str(p.get("name") or "").strip()})
+    _log.info("Discovered %d partition(s): %s", len(names), ", ".join(names) if names else "(none)")
+    return names
+
+
+def discover_client_ssl_profiles(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
+    """All client-ssl (termination) profiles, optionally restricted to `partitions`."""
+    profiles = _filter_by_partition(client.get_all(CLIENT_SSL_PATH), partitions)
     _log.info("Discovered %d client-ssl profile(s).", len(profiles))
     return profiles
 
 
-def discover_server_ssl_profiles(client: BigIPClient) -> List[Dict]:
-    """All server-ssl (re-encryption to backend) profiles, every partition."""
-    profiles = client.get_all(SERVER_SSL_PATH)
+def discover_server_ssl_profiles(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
+    """All server-ssl (re-encryption to backend) profiles, optionally restricted to `partitions`."""
+    profiles = _filter_by_partition(client.get_all(SERVER_SSL_PATH), partitions)
     _log.info("Discovered %d server-ssl profile(s).", len(profiles))
     return profiles
 
 
-def discover_cipher_rules(client: BigIPClient) -> List[Dict]:
+def discover_cipher_rules(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
     """Modern (TMOS 13+) cipher rule objects, referenced by cipher groups."""
-    rules = client.get_all(CIPHER_RULE_PATH)
+    rules = _filter_by_partition(client.get_all(CIPHER_RULE_PATH), partitions)
     _log.info("Discovered %d cipher rule(s).", len(rules))
     return rules
 
 
-def discover_cipher_groups(client: BigIPClient) -> List[Dict]:
+def discover_cipher_groups(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
     """Cipher group objects; profiles reference these via cipherGroup."""
-    groups = client.get_all(CIPHER_GROUP_PATH)
+    groups = _filter_by_partition(client.get_all(CIPHER_GROUP_PATH), partitions)
     _log.info("Discovered %d cipher group(s).", len(groups))
     return groups
 
 
-def discover_ssl_certs(client: BigIPClient) -> List[Dict]:
+def discover_ssl_certs(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
     """
     SSL certificate metadata (subject, issuer, expiration, and — on TMOS
     versions that expose them — keySize/signatureAlgorithm/keyType/SAN).
@@ -62,19 +113,21 @@ def discover_ssl_certs(client: BigIPClient) -> List[Dict]:
     (GET-only guarantee). Where TMOS omits a field the scorer/report marks
     that finding "unknown" rather than guessing.
     """
-    certs = client.get_all(SSL_CERT_PATH)
+    certs = _filter_by_partition(client.get_all(SSL_CERT_PATH), partitions)
     _log.info("Discovered %d SSL certificate object(s).", len(certs))
     return certs
 
 
-def discover_virtual_servers(client: BigIPClient) -> List[Dict]:
+def discover_virtual_servers(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
     """
     Virtual servers, expanded with their profile references, so profiles
     can be cross-referenced to the traffic paths that use them (an
     unattached client-ssl profile is lower-priority to remediate, and the
     SSL endpoint inventory needs the VS -> profile linkage to build rows).
     """
-    vs = client.get_all(VIRTUAL_PATH, params={"expandSubcollections": "true"})
+    vs = _filter_by_partition(
+        client.get_all(VIRTUAL_PATH, params={"expandSubcollections": "true"}), partitions
+    )
     _log.info("Discovered %d virtual server(s).", len(vs))
     return vs
 
@@ -160,14 +213,49 @@ class CryptoDiscoveryBundle:
     client_ssl_index: Dict[str, Dict] = field(default_factory=dict)
     server_ssl_index: Dict[str, Dict] = field(default_factory=dict)
 
+    # Partition coverage bookkeeping (see module docstring).
+    partitions_available: List[str] = field(default_factory=list)   # from /mgmt/tm/sys/partition; [] = could not enumerate
+    partitions_scanned: List[str] = field(default_factory=list)     # effective scope for this run
+    partitions_without_ssl_objects: List[str] = field(default_factory=list)  # informational, not necessarily an error
 
-def discover_all(client: BigIPClient, evaluate_virtual_servers: bool = True) -> CryptoDiscoveryBundle:
-    """Single read-only discovery pass feeding both scoring and reporting."""
-    client_profiles = discover_client_ssl_profiles(client)
-    server_profiles = discover_server_ssl_profiles(client)
-    certs = discover_ssl_certs(client)
-    cipher_groups = discover_cipher_groups(client)
-    vs_list = discover_virtual_servers(client) if evaluate_virtual_servers else []
+
+def discover_all(
+    client: BigIPClient,
+    evaluate_virtual_servers: bool = True,
+    partitions: Optional[Iterable[str]] = None,
+) -> CryptoDiscoveryBundle:
+    """
+    Single read-only discovery pass feeding both scoring and reporting.
+
+    `partitions`, if given, restricts the run to that allowlist (mirrors
+    the sibling WAF tool's `--partitions` semantics); omit it to cover
+    every partition the account can see. Either way, `/mgmt/tm/sys/partition`
+    is enumerated so the report can state exactly what was scanned and flag
+    any partition that came back with zero SSL-related objects.
+    """
+    partition_filter = {str(p).strip() for p in (partitions or []) if str(p).strip()} or None
+    available = discover_partitions(client)
+
+    client_profiles = discover_client_ssl_profiles(client, partition_filter)
+    server_profiles = discover_server_ssl_profiles(client, partition_filter)
+    certs = discover_ssl_certs(client, partition_filter)
+    cipher_groups = discover_cipher_groups(client, partition_filter)
+    vs_list = discover_virtual_servers(client, partition_filter) if evaluate_virtual_servers else []
+
+    observed = {
+        _partition_of(item)
+        for collection in (client_profiles, server_profiles, certs, vs_list)
+        for item in collection
+    }
+    scanned = sorted(partition_filter) if partition_filter else (available or sorted(observed))
+    without_ssl_objects = [p for p in scanned if p not in observed]
+    if without_ssl_objects:
+        _log.warning(
+            "%d partition(s) had no client-ssl/server-ssl/cert/virtual-server objects "
+            "in this run: %s. If SSL configuration is expected there, verify the "
+            "authenticated account's Partition Access includes it.",
+            len(without_ssl_objects), ", ".join(without_ssl_objects),
+        )
 
     return CryptoDiscoveryBundle(
         client_ssl_profiles=client_profiles,
@@ -180,4 +268,7 @@ def discover_all(client: BigIPClient, evaluate_virtual_servers: bool = True) -> 
         cipher_group_index=index_cipher_groups_by_path(cipher_groups),
         client_ssl_index=index_profiles_by_path(client_profiles),
         server_ssl_index=index_profiles_by_path(server_profiles),
+        partitions_available=available,
+        partitions_scanned=scanned,
+        partitions_without_ssl_objects=without_ssl_objects,
     )

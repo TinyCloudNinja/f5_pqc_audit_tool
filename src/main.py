@@ -55,6 +55,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-vs-lookup", action="store_true",
                     help="Skip virtual server cross-reference and the TLS/SSL endpoint "
                          "inventory table (faster; profile attachment won't be reported)")
+    p.add_argument("--partitions", default=None,
+                    help="Comma-separated partition allowlist (e.g. 'Common,AppA'). "
+                         "Default: every partition the account can see — objects in "
+                         "non-Common partitions are included automatically, this flag "
+                         "only narrows scope, it isn't required to reach them.")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -73,6 +78,10 @@ def main(argv=None) -> int:
     report_format = args.report_format or audit_cfg.get("report_format", "html")
     green_threshold = args.pass_threshold if args.pass_threshold is not None else float(audit_cfg.get("pass_threshold", 85.0))
     fail_on_tier = args.fail_on_tier or audit_cfg.get("fail_on_tier", "PQC_VULNERABLE")
+    if args.partitions:
+        partitions = [p.strip() for p in args.partitions.split(",") if p.strip()]
+    else:
+        partitions = audit_cfg.get("partitions") or None
 
     if not host:
         print("Error: --host is required (or set bigip.host in config.yaml).", file=sys.stderr)
@@ -106,7 +115,10 @@ def main(argv=None) -> int:
         client.authenticate()
         # Single discovery pass — scoring and the TLS/SSL endpoint inventory
         # table both read from this bundle instead of issuing duplicate GETs.
-        bundle = crypto_inventory.discover_all(client, evaluate_virtual_servers=evaluate_vs)
+        bundle = crypto_inventory.discover_all(
+            client, evaluate_virtual_servers=evaluate_vs, partitions=partitions,
+        )
+        log.info("Partitions scanned: %s", ", ".join(bundle.partitions_scanned) or "(none discovered)")
         results = audit_device(bundle=bundle, green_threshold=green_threshold)
         endpoint_rows = build_ssl_endpoint_rows(bundle) if evaluate_vs else []
     except AuthenticationError as exc:
@@ -124,12 +136,18 @@ def main(argv=None) -> int:
         log.warning("No virtual servers with an SSL profile attached were found.")
 
     if report_format in ("html", "both"):
-        html_path = generate_html_report(results, endpoint_rows, output_dir, device_hostname=host)
+        html_path = generate_html_report(
+            results, endpoint_rows, output_dir, device_hostname=host,
+            partitions_scanned=bundle.partitions_scanned,
+            partitions_without_ssl_objects=bundle.partitions_without_ssl_objects,
+        )
         log.info("HTML report written to %s", html_path)
     if report_format in ("markdown", "both"):
         md_path = generate_markdown_report(
             results, output_dir, device_hostname=host,
             endpoint_rows=endpoint_rows if evaluate_vs else None,
+            partitions_scanned=bundle.partitions_scanned,
+            partitions_without_ssl_objects=bundle.partitions_without_ssl_objects,
         )
         log.info("Markdown report written to %s", md_path)
 

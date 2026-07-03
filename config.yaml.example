@@ -7,6 +7,11 @@ bigip:
   login_provider: "tmos"     # Change for RADIUS/LDAP/AD auth providers
 
 audit:
+  # partitions: ["Common", "AppA"]
+  #   Optional allowlist. Leave commented-out (or empty) to scan every
+  #   partition the authenticated account can see — objects in non-Common
+  #   partitions (virtual servers, client-ssl/server-ssl profiles, certs)
+  #   are included automatically; this only narrows scope if you want it.
   output_dir: "../f5_pqc_audit_output"
   report_format: "html"       # html | markdown | both — html is the primary,
                                # executive-facing report (leads with the

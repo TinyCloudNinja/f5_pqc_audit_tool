@@ -121,6 +121,8 @@ def generate_markdown_report(
     output_dir: str,
     device_hostname: str = "",
     endpoint_rows: Optional[List[SSLEndpointRow]] = None,
+    partitions_scanned: Optional[List[str]] = None,
+    partitions_without_ssl_objects: Optional[List[str]] = None,
 ) -> Path:
     """Write a single Markdown report covering every scored SSL profile."""
     reports_dir = ensure_dir(Path(output_dir) / "reports")
@@ -136,8 +138,19 @@ def generate_markdown_report(
         "",
         f"**Device:** {device_hostname or 'unknown'}  ",
         f"**Generated:** {ts}  ",
+        f"**Partitions scanned:** {', '.join(partitions_scanned) if partitions_scanned else 'unknown'}  ",
         f"**Profiles evaluated:** {n_total}",
         "",
+    ]
+
+    if partitions_without_ssl_objects:
+        parts += [
+            f"> **Note:** {len(partitions_without_ssl_objects)} partition(s) had no "
+            f"client-ssl/server-ssl/certificate/virtual-server objects in this run: "
+            f"{', '.join(partitions_without_ssl_objects)}. If SSL configuration is "
+            f"expected there, verify the authenticated account's Partition Access "
+            f"includes it.",
+            "",
     ]
 
     if endpoint_rows is not None:

@@ -18,7 +18,7 @@ from __future__ import annotations
 import html as _html_mod
 import json
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .pqc_auditor import PQCResult
 from .pqc_scoring_config import PQC_SCORING_CONFIG
@@ -250,10 +250,14 @@ def generate_html_report(
     endpoint_rows: List[SSLEndpointRow],
     output_dir: str,
     device_hostname: str = "",
+    partitions_scanned: Optional[List[str]] = None,
+    partitions_without_ssl_objects: Optional[List[str]] = None,
 ) -> Path:
     reports_dir = ensure_dir(Path(output_dir) / "reports")
     ordered = sorted(results, key=lambda r: r.score)
     ts = iso_timestamp()
+    partitions_scanned = partitions_scanned or []
+    partitions_without_ssl_objects = partitions_without_ssl_objects or []
 
     counts = {"PQC_VULNERABLE": 0, "CLASSICAL_WEAK": 0, "CLASSICAL_HARDENED": 0, "PQC_READY": 0}
     for r in ordered:
@@ -285,12 +289,24 @@ def generate_html_report(
         "<table class='results run-info-table'><tbody>"
         f"<tr><th>Device</th><td>{_esc(device_hostname or 'unknown')}</td></tr>"
         f"<tr><th>Generated</th><td>{_esc(ts)}</td></tr>"
+        f"<tr><th>Partitions Scanned</th><td>{_esc(', '.join(partitions_scanned) or 'unknown')}</td></tr>"
         f"<tr><th>SSL Profiles Evaluated</th><td>{len(ordered)}</td></tr>"
         f"<tr><th>PQC-Hybrid Ready</th><td>{ready_count}</td></tr>"
         f"<tr><th>TLS/SSL Endpoint Rows</th><td>{len(endpoint_rows)}</td></tr>"
         "</tbody></table>"
         "</section>"
     )
+
+    coverage_banner = ""
+    if partitions_without_ssl_objects:
+        coverage_banner = (
+            "<div class='banner-info'>"
+            f"<strong>{len(partitions_without_ssl_objects)} partition(s) had no client-ssl/server-ssl/certificate/virtual-server "
+            f"objects in this run:</strong> {_esc(', '.join(partitions_without_ssl_objects))}. "
+            "If SSL configuration is expected there, verify the authenticated account's "
+            "Partition Access includes it — see Run Info for the full partition list scanned."
+            "</div>"
+        )
 
     html_doc = (
         "<!DOCTYPE html><html lang='en'><head><meta charset='UTF-8'>"
@@ -314,6 +330,7 @@ def generate_html_report(
         f"<div class='nav-list'>{''.join(nav_items)}</div>"
         "</nav>"
         "<main class='main' role='main'>"
+        f"{coverage_banner}"
         f"{_build_endpoints_section(endpoint_rows)}"
         f"{_build_summary_section(ordered)}"
         "<section id='detail-view' class='view' role='region' aria-label='SSL profile detail'></section>"
@@ -406,6 +423,7 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .table-scroll{overflow-x:auto;border-radius:6px}
 .copy-toast{position:fixed;bottom:22px;right:22px;background:#16213e;color:#fff;padding:10px 18px;border-radius:6px;font-size:13px;box-shadow:0 4px 14px rgba(0,0,0,.25);opacity:0;pointer-events:none;transition:opacity .25s;z-index:999}
 .copy-toast.show{opacity:1}
+.banner-info{background:#fff3cd;border:1px solid #ffc107;border-radius:6px;padding:12px 16px;color:#7a5a00;margin-bottom:14px;font-size:13px}
 """
 
 _EXEC_JS = r"""

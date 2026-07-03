@@ -54,6 +54,30 @@ per-SSL-profile detail view (sidebar nav — same interaction pattern as
 the WAF tool's dashboard) with protocol/cipher findings, certificate
 findings, and remediation per profile.
 
+### Partition coverage
+
+Virtual servers, certificates/keys, and client-ssl/server-ssl profiles are
+commonly configured in partitions other than `/Common`. A plain iControl
+REST collection GET (no partition scoping in the URL) already returns
+objects across every partition the authenticated account can see — TMOS
+does not restrict collection GETs to a "current partition" the way the
+`tmsh` shell prompt does — so this is covered by default with no extra
+flags. On top of that, every run:
+
+- Enumerates the device's partitions (`/mgmt/tm/sys/partition`) and
+  records exactly which ones were in scope — shown in the report's Run
+  Info panel.
+- Cross-checks which partitions actually turned up SSL-related objects
+  and surfaces a banner (HTML) / note (Markdown) listing any partition
+  that came back empty, since that can also mean the account's
+  **Partition Access** role is scoped to less than "All Partitions" —
+  worth confirming rather than silently under-reporting the fleet.
+- Accepts `--partitions Common,AppA` (or `audit.partitions` in
+  `config.yaml`) to **restrict** scope to an allowlist when you only want
+  a subset audited — mirroring the sibling WAF tool's `partitions` filter.
+  You do not need this flag to *reach* non-Common partitions; it only
+  narrows scope.
+
 A Markdown report (`--report-format markdown` or `both`) is still
 available as a secondary, terminal-friendly/diffable format — useful for
 CI logs or PR comments — and includes the same endpoint inventory as a
@@ -169,6 +193,7 @@ directly (default `output_dir` is `../f5_pqc_audit_output`).
 | `--pass-threshold` | Score lower bound for the PQC-Ready tier (default 85) |
 | `--fail-on-tier` | Exit non-zero if any profile is at or below this tier |
 | `--no-vs-lookup` | Skip virtual-server cross-reference **and** the TLS/SSL endpoint inventory table (faster) |
+| `--partitions` | Comma-separated partition allowlist (e.g. `Common,AppA`); default is every partition the account can see |
 | `-v` / `--verbose` | Debug logging |
 
 ## Roadmap ideas
