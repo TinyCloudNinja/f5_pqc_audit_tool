@@ -1,10 +1,15 @@
 """
 Markdown report generation for PQC audit results.
+
+Secondary format — HTML (html_report.py) is the primary executive-facing
+report. This is kept for terminal-friendly/diffable output (CI logs, PR
+comments, grep-ability).
 """
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .pqc_auditor import PQCResult
+from .ssl_endpoint_inventory import SSLEndpointRow
 from .utils import ensure_dir, iso_timestamp, sanitize_filename
 
 
@@ -93,13 +98,32 @@ def generate_summary_table(results: List[PQCResult]) -> str:
     return "\n".join(lines)
 
 
+def _endpoint_inventory_table(rows: List[SSLEndpointRow]) -> str:
+    if not rows:
+        return "_No virtual servers with a client-ssl or server-ssl profile attached were found._"
+    lines = [
+        "| Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
+        "Client SSL Cipher String | Server SSL Profile(s) | Server SSL Cipher String(s) | "
+        "Cert Ref | Certificate Subject | Certificate SAN |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
+            f"{r.client_ssl_profile} | `{r.client_ssl_ciphers}` | {r.server_ssl_profiles} | "
+            f"`{r.server_ssl_ciphers}` | {r.cert_ref} | {r.cert_subject} | {r.cert_san} |"
+        )
+    return "\n".join(lines)
+
+
 def generate_markdown_report(
     results: List[PQCResult],
     output_dir: str,
     device_hostname: str = "",
+    endpoint_rows: Optional[List[SSLEndpointRow]] = None,
 ) -> Path:
     """Write a single Markdown report covering every scored SSL profile."""
-    ensure_dir(output_dir)
+    reports_dir = ensure_dir(Path(output_dir) / "reports")
     ts = iso_timestamp()
     n_total = len(results)
     n_red = sum(1 for r in results if r.tier == "PQC_VULNERABLE")
@@ -114,6 +138,17 @@ def generate_markdown_report(
         f"**Generated:** {ts}  ",
         f"**Profiles evaluated:** {n_total}",
         "",
+    ]
+
+    if endpoint_rows is not None:
+        parts += [
+            "## TLS/SSL Endpoint Inventory",
+            "",
+            _endpoint_inventory_table(endpoint_rows),
+            "",
+        ]
+
+    parts += [
         "## Summary",
         "",
         f"- 🔴 Vulnerable — Review Now: {n_red}",
@@ -131,6 +166,6 @@ def generate_markdown_report(
 
     content = "\n".join(parts)
     filename = f"PQC_audit_{sanitize_filename(device_hostname or 'device')}_{ts.replace(':', '')}.md"
-    out_path = Path(output_dir) / filename
+    out_path = reports_dir / filename
     out_path.write_text(content, encoding="utf-8")
     return out_path

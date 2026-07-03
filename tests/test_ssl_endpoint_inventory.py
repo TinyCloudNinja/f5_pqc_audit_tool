@@ -1,0 +1,142 @@
+from src.crypto_inventory import CryptoDiscoveryBundle
+from src.ssl_endpoint_inventory import build_ssl_endpoint_rows, parse_destination
+
+
+# ── Destination parsing ───────────────────────────────────────────────────────────
+
+def test_parse_destination_ipv4():
+    assert parse_destination("/Common/10.1.1.5:443") == ("10.1.1.5", "443")
+
+
+def test_parse_destination_ipv4_with_route_domain():
+    assert parse_destination("/Common/10.1.1.5%1:443") == ("10.1.1.5", "443")
+
+
+def test_parse_destination_ipv6():
+    assert parse_destination("/Common/2001:db8::5.443") == ("2001:db8::5", "443")
+
+
+def test_parse_destination_ipv6_with_route_domain():
+    assert parse_destination("/Common/2001:db8::5%1.443") == ("2001:db8::5", "443")
+
+
+def test_parse_destination_empty():
+    assert parse_destination("") == ("unknown", "unknown")
+
+
+def test_parse_destination_no_port():
+    ip, port = parse_destination("/Common/some-vaddr-name")
+    assert ip == "some-vaddr-name"
+    assert port == "unknown"
+
+
+# ── Row construction ──────────────────────────────────────────────────────────────
+
+def _vs(name, destination, profiles):
+    return {
+        "name": name,
+        "partition": "Common",
+        "fullPath": f"/Common/{name}",
+        "destination": destination,
+        "profilesReference": {"items": profiles},
+    }
+
+
+def test_endpoint_row_built_for_client_and_server_ssl():
+    vs = _vs("app1-vs", "/Common/10.1.1.5:443", [
+        {"name": "my-clientssl", "fullPath": "/Common/my-clientssl", "context": "clientside"},
+        {"name": "my-serverssl", "fullPath": "/Common/my-serverssl", "context": "serverside"},
+        {"name": "tcp", "fullPath": "/Common/tcp", "context": "all"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/my-clientssl": {
+                "name": "my-clientssl", "fullPath": "/Common/my-clientssl",
+                "ciphers": "ECDHE-RSA-AES128-GCM-SHA256",
+                "certKeyChain": [{"name": "default", "cert": "/Common/mycert.crt"}],
+            },
+        },
+        server_ssl_index={
+            "/Common/my-serverssl": {"name": "my-serverssl", "fullPath": "/Common/my-serverssl", "ciphers": "DEFAULT"},
+        },
+        cert_index={
+            "/Common/mycert.crt": {
+                "subject": "CN=example.com",
+                "subjectAlternativeName": "DNS:example.com, DNS:www.example.com",
+            },
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.vs_name == "app1-vs"
+    assert row.virtual_ip == "10.1.1.5"
+    assert row.service_port == "443"
+    assert row.client_ssl_profile == "my-clientssl"
+    assert row.client_ssl_ciphers == "ECDHE-RSA-AES128-GCM-SHA256"
+    assert row.server_ssl_profiles == "my-serverssl"
+    assert row.server_ssl_ciphers == "DEFAULT"
+    assert row.cert_subject == "CN=example.com"
+    assert "www.example.com" in row.cert_san
+
+
+def test_vs_with_no_ssl_profiles_is_excluded():
+    vs = _vs("plaintext-vs", "/Common/10.1.1.6:80", [
+        {"name": "tcp", "fullPath": "/Common/tcp", "context": "all"},
+    ])
+    bundle = CryptoDiscoveryBundle(virtual_servers=[vs])
+    assert build_ssl_endpoint_rows(bundle) == []
+
+
+def test_multiple_certs_in_chain_produce_multiple_rows():
+    vs = _vs("dual-cert-vs", "/Common/10.1.1.7:443", [
+        {"name": "dual-clientssl", "fullPath": "/Common/dual-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/dual-clientssl": {
+                "name": "dual-clientssl", "fullPath": "/Common/dual-clientssl",
+                "ciphers": "ECDHE-RSA-AES128-GCM-SHA256",
+                "certKeyChain": [
+                    {"name": "rsa", "cert": "/Common/rsa.crt"},
+                    {"name": "ecdsa", "cert": "/Common/ecdsa.crt"},
+                ],
+            },
+        },
+        cert_index={
+            "/Common/rsa.crt": {"subject": "CN=example.com (RSA)"},
+            "/Common/ecdsa.crt": {"subject": "CN=example.com (ECDSA)"},
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 2
+    subjects = {r.cert_subject for r in rows}
+    assert subjects == {"CN=example.com (RSA)", "CN=example.com (ECDSA)"}
+
+
+def test_missing_cert_metadata_reports_unknown_not_blank():
+    vs = _vs("nometa-vs", "/Common/10.1.1.8:443", [
+        {"name": "nometa-clientssl", "fullPath": "/Common/nometa-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/nometa-clientssl": {
+                "name": "nometa-clientssl", "fullPath": "/Common/nometa-clientssl",
+                "certKeyChain": [{"name": "default", "cert": "/Common/nometa.crt"}],
+            },
+        },
+        cert_index={},  # cert not returned by the API for this TMOS version
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert "Unknown" in rows[0].cert_subject
+    assert "Unknown" in rows[0].cert_san

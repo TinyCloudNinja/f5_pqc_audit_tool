@@ -4,7 +4,7 @@ A Python CLI application that connects to an F5 BIG-IP device via the
 iControl REST API and performs a **read-only** audit of TLS configuration
 (client-ssl and server-ssl profiles, cipher configuration, and certificate
 metadata) against post-quantum-readiness criteria, producing a per-profile
-Posture Score and a Markdown report.
+Posture Score and an executive-facing **HTML report**.
 
 > **Read-Only Guarantee** — This tool issues GET requests only. It never
 > creates, modifies, deletes, or applies any configuration on the BIG-IP
@@ -13,11 +13,51 @@ Posture Score and a Markdown report.
 This project was scaffolded from the connection/auth/reporting patterns of
 a sibling tool, [`f5_aWAF_Policy_Audit`](../f5_aWAF_Policy_Audit) (an F5
 ASM/AWAF policy compliance auditor) — the iControl REST client, retry/token
-handling, and Markdown report structure are carried over largely as-is;
-everything crypto-specific (`crypto_inventory.py`, `pqc_scoring_config.py`,
-`pqc_auditor.py`) is new.
+handling, and the HTML dashboard's visual language (dark navy header,
+sidebar nav with swap-in detail panels, tier badges/pills, `table.results`/
+`table.findings` styling) are carried over from that tool so reports from
+both read as one family. Everything crypto-specific
+(`crypto_inventory.py`, `ssl_endpoint_inventory.py`, `pqc_scoring_config.py`,
+`pqc_auditor.py`, `html_report.py`) is new.
 
 ---
+
+## Primary report: HTML executive dashboard
+
+`--report-format html` (the default) writes a single self-contained HTML
+file to `<output_dir>/reports/`. It leads with the **TLS/SSL Endpoint
+Inventory** — the table an executive/leadership reviewer actually needs:
+every virtual server that terminates or re-encrypts TLS, and what's
+serving it.
+
+A single BIG-IP virtual server can carry **multiple client-ssl profiles**
+(SNI — several certs/keys served by one VS) and **multiple server-ssl
+profiles** (re-encryption to different backend pools); the table expands
+that into one row per (virtual server, client-ssl profile, certificate)
+combination rather than collapsing a multi-cert VS into one ambiguous row.
+Columns: Virtual Server, Partition, Virtual IP, Port, Client SSL Profile +
+Cipher String, Server SSL Profile(s) + Cipher String(s), Cert Ref,
+Certificate Subject, Certificate SAN.
+
+Every row has a **Copy row** button, and the table toolbar has a
+**Copy table** button — both copy tab-separated values to the clipboard,
+which pastes directly into Excel/Google Sheets as columns (or can be
+saved as a `.csv`). Copy uses `navigator.clipboard` where available and
+falls back to a hidden-textarea `execCommand('copy')` so it still works
+when the report is opened straight from disk (`file://`), where the
+Clipboard API's secure-context requirement would otherwise silently fail.
+A filter box above the table does client-side substring filtering (VS
+name, IP, cert subject/SAN, etc.) without needing a server.
+
+Below the endpoint table: a PQC posture summary (tier counts) and a
+per-SSL-profile detail view (sidebar nav — same interaction pattern as
+the WAF tool's dashboard) with protocol/cipher findings, certificate
+findings, and remediation per profile.
+
+A Markdown report (`--report-format markdown` or `both`) is still
+available as a secondary, terminal-friendly/diffable format — useful for
+CI logs or PR comments — and includes the same endpoint inventory as a
+plain table.
 
 ## What it checks
 
@@ -69,6 +109,16 @@ Scoring model, thresholds, and all classification tables live in
   (`PQC_HYBRID_GROUPS` in `pqc_scoring_config.py`) since there's no
   standard registry endpoint on BIG-IP to query supported groups from.
   Update it as your TMOS versions add new hybrid groups.
+- **Certificate Subject/SAN field names are best-effort.** `ssl_endpoint_inventory.py`
+  checks several plausible TMOS field names (`subject`/`commonName`,
+  `subjectAlternativeName`/`sanList`/`san`) since the exact key varies by
+  version; if none are present the cell reads "Unknown — not reported by
+  API" rather than a blank or fabricated value.
+- **Virtual server destination parsing is best-effort for named virtual
+  addresses.** IPv4, IPv6 (BIG-IP's `.`-before-port convention), and
+  route-domain (`%id`) destinations are parsed correctly; a destination
+  that references a named virtual-address object (rather than a literal
+  IP) is shown as-is rather than resolved to its underlying IP.
 
 None of these are silent — every "can't determine" case surfaces in the
 report as `unknown` rather than being scored as pass or fail.
@@ -103,8 +153,8 @@ Or with a config file only:
 python -m src.main --config config.yaml
 ```
 
-Report and log are written to `audit.output_dir` (default
-`../f5_pqc_audit_output`).
+Report is written to `<output_dir>/reports/`; the run log to `<output_dir>`
+directly (default `output_dir` is `../f5_pqc_audit_output`).
 
 ### CLI flags
 
@@ -115,9 +165,10 @@ Report and log are written to `audit.output_dir` (default
 | `--password` | Password (prefer `BIGIP_PASS` env var or the interactive prompt) |
 | `--verify-ssl` / `--no-verify-ssl` | Enforce/skip TLS verification to the device itself |
 | `--output-dir` | Report/log output directory |
+| `--report-format` | `html` (default) \| `markdown` \| `both` |
 | `--pass-threshold` | Score lower bound for the PQC-Ready tier (default 85) |
 | `--fail-on-tier` | Exit non-zero if any profile is at or below this tier |
-| `--no-vs-lookup` | Skip virtual-server cross-reference (faster) |
+| `--no-vs-lookup` | Skip virtual-server cross-reference **and** the TLS/SSL endpoint inventory table (faster) |
 | `-v` / `--verbose` | Debug logging |
 
 ## Roadmap ideas

@@ -1,0 +1,189 @@
+"""
+TLS/SSL endpoint inventory — the executive-facing "what is actually
+terminating/re-encrypting TLS, and with what certificate" view.
+
+A single BIG-IP virtual server can carry multiple client-ssl profiles
+(SNI — multiple certs/keys served by one VS) and multiple server-ssl
+profiles (re-encryption to different backend pools). This module expands
+that into one row per (virtual server, client-ssl profile, certificate)
+combination so every cert actually served by an endpoint gets its own
+line, rather than collapsing a multi-cert VS into a single ambiguous row.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+from . import crypto_inventory as inv
+from .utils import get_logger
+
+_log = get_logger("ssl_endpoint_inventory")
+
+_UNKNOWN = "Unknown — not reported by API"
+
+
+@dataclass
+class SSLEndpointRow:
+    vs_name: str
+    vs_partition: str
+    vs_full_path: str
+    virtual_ip: str
+    service_port: str
+    client_ssl_profile: str
+    client_ssl_ciphers: str
+    server_ssl_profiles: str
+    server_ssl_ciphers: str
+    cert_ref: str
+    cert_subject: str
+    cert_san: str
+
+
+# ── Destination parsing ────────────────────────────────────────────────────────
+
+def parse_destination(destination: str) -> tuple:
+    """
+    Split a BIG-IP virtual server `destination` value into (ip, port).
+
+    TMOS formats observed:
+      "/Common/10.1.1.5:443"            IPv4, ":" before port
+      "/Common/10.1.1.5%1:443"          IPv4 + route domain
+      "/Common/2001:db8::5.443"         IPv6, "." before port (":" would be
+                                         ambiguous inside an IPv6 address)
+      "/Common/2001:db8::5%1.443"       IPv6 + route domain
+
+    A destination can also reference a named virtual-address object
+    instead of a literal IP; that name is returned as-is (best effort —
+    resolving it to the underlying IP would need an extra API call this
+    function doesn't make).
+    """
+    dest = str(destination or "").strip()
+    if not dest or dest == "—":
+        return "unknown", "unknown"
+
+    tail = dest.rstrip("/").split("/")[-1]
+    if not tail:
+        return "unknown", "unknown"
+
+    # More than one colon in the address portion means IPv6 — BIG-IP then
+    # separates the port with "." instead of ":" to avoid ambiguity.
+    # (A bare IPv4-or-hostname:port destination has exactly one colon.)
+    if tail.count(":") > 1:
+        ip_part, sep, port_part = tail.rpartition(".")
+    else:
+        ip_part, sep, port_part = tail.rpartition(":")
+
+    if not sep:
+        return tail.split("%")[0], "unknown"
+
+    ip_part = ip_part.split("%")[0]
+    return ip_part or "unknown", port_part or "unknown"
+
+
+# ── Cert / cipher helpers ────────────────────────────────────────────────────────
+
+def _cipher_label(profile: Dict) -> str:
+    cipher_group = profile.get("cipherGroup")
+    if cipher_group:
+        return f"[Cipher Group] {cipher_group}"
+    ciphers = profile.get("ciphers")
+    return ciphers if ciphers else "DEFAULT"
+
+
+def _cert_subject_and_san(cert_obj: Optional[Dict]) -> tuple:
+    if not cert_obj:
+        return _UNKNOWN, _UNKNOWN
+
+    subject = (
+        cert_obj.get("subject")
+        or cert_obj.get("commonName")
+        or cert_obj.get("certificateKeyCommonName")
+        or _UNKNOWN
+    )
+
+    san_raw = (
+        cert_obj.get("subjectAlternativeName")
+        or cert_obj.get("sanList")
+        or cert_obj.get("san")
+        or cert_obj.get("alternateNames")
+    )
+    if isinstance(san_raw, list):
+        san = ", ".join(str(s) for s in san_raw) if san_raw else "None reported"
+    elif isinstance(san_raw, str) and san_raw.strip():
+        san = san_raw.strip()
+    else:
+        san = "None reported"
+
+    return subject, san
+
+
+def _matched_profiles(refs: List[Dict], vs_partition: str, index: Dict[str, Dict]) -> List[Dict]:
+    matched = []
+    for ref in refs:
+        full_path = inv.vs_profile_full_path(ref, default_partition=vs_partition)
+        profile = index.get(full_path)
+        if profile:
+            matched.append(profile)
+    return matched
+
+
+# ── Row construction ──────────────────────────────────────────────────────────────
+
+def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndpointRow]:
+    """
+    One row per (virtual server, client-ssl profile, certificate) triple.
+    Virtual servers with no client-ssl or server-ssl profile attached at
+    all are excluded — this table is specifically the TLS/SSL endpoint
+    inventory, not a full VS inventory.
+    """
+    rows: List[SSLEndpointRow] = []
+
+    for vs in bundle.virtual_servers:
+        vs_name = str(vs.get("name") or "unknown")
+        vs_partition = str(vs.get("partition") or "Common")
+        vs_full = str(vs.get("fullPath") or f"/{vs_partition}/{vs_name}")
+
+        client_refs, server_refs = inv.vs_ssl_profile_refs(vs)
+        matched_client = _matched_profiles(client_refs, vs_partition, bundle.client_ssl_index)
+        matched_server = _matched_profiles(server_refs, vs_partition, bundle.server_ssl_index)
+
+        if not matched_client and not matched_server:
+            continue
+
+        virtual_ip, port = parse_destination(vs.get("destination", ""))
+        server_names = "; ".join(p.get("name", "unknown") for p in matched_server) or "—"
+        server_ciphers = "; ".join(_cipher_label(p) for p in matched_server) or "—"
+
+        if matched_client:
+            for profile in matched_client:
+                client_cipher = _cipher_label(profile)
+                chain = profile.get("certKeyChain") or []
+                if not isinstance(chain, list) or not chain:
+                    rows.append(SSLEndpointRow(
+                        vs_name, vs_partition, vs_full, virtual_ip, port,
+                        profile.get("name", "unknown"), client_cipher,
+                        server_names, server_ciphers,
+                        "—", "No certificate configured", "No certificate configured",
+                    ))
+                    continue
+                for entry in chain:
+                    cert_ref = str(entry.get("cert", ""))
+                    cert_obj = bundle.cert_index.get(cert_ref) or bundle.cert_index.get(cert_ref.lstrip("/"))
+                    subject, san = _cert_subject_and_san(cert_obj)
+                    rows.append(SSLEndpointRow(
+                        vs_name, vs_partition, vs_full, virtual_ip, port,
+                        profile.get("name", "unknown"), client_cipher,
+                        server_names, server_ciphers,
+                        entry.get("name", "default"), subject, san,
+                    ))
+        else:
+            # Server-ssl only: no client-side TLS termination on this VS
+            # (e.g. an internal re-encryption-only path). Uncommon but valid.
+            rows.append(SSLEndpointRow(
+                vs_name, vs_partition, vs_full, virtual_ip, port,
+                "—", "—", server_names, server_ciphers,
+                "—", "—", "—",
+            ))
+
+    rows.sort(key=lambda r: (r.vs_partition.lower(), r.vs_name.lower(), r.client_ssl_profile.lower()))
+    _log.info("Built %d SSL endpoint row(s) from %d virtual server(s).", len(rows), len(bundle.virtual_servers))
+    return rows

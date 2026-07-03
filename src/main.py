@@ -2,8 +2,10 @@
 F5 BIG-IP Post-Quantum Cryptography (PQC) Readiness Auditor — CLI entrypoint.
 
 Read-only: connects via iControl REST, discovers client-ssl/server-ssl
-profiles, certs, and cipher groups, scores each profile's PQC readiness,
-and writes a Markdown report. Issues GET requests only.
+profiles, certs, cipher groups, and virtual servers in a single pass,
+scores each profile's PQC readiness, builds the TLS/SSL endpoint
+inventory, and writes an HTML report (primary, executive-facing) and/or
+a Markdown report. Issues GET requests only.
 """
 import argparse
 import getpass
@@ -12,9 +14,12 @@ import sys
 
 import yaml
 
+from . import crypto_inventory
 from .bigip_client import AuthenticationError, BigIPClient
+from .html_report import generate_html_report
 from .pqc_auditor import audit_device
 from .report_generator import generate_markdown_report
+from .ssl_endpoint_inventory import build_ssl_endpoint_rows
 from .utils import setup_logging
 
 
@@ -42,11 +47,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-verify-ssl", dest="verify_ssl", action="store_false")
     p.add_argument("--login-provider", default=None, help="Auth provider name (default: tmos)")
     p.add_argument("--output-dir", default=None, help="Directory for the report and log file")
+    p.add_argument("--report-format", default=None, choices=["html", "markdown", "both"],
+                    help="Report format(s) to write (default: html)")
     p.add_argument("--pass-threshold", type=float, default=None, help="PQC_READY tier lower bound (0-100, default 85)")
     p.add_argument("--fail-on-tier", default=None, choices=["PQC_VULNERABLE", "CLASSICAL_WEAK", "CLASSICAL_HARDENED"],
                     help="Exit non-zero if any profile is at this tier or worse")
     p.add_argument("--no-vs-lookup", action="store_true",
-                    help="Skip virtual server cross-reference (faster; profile attachment won't be reported)")
+                    help="Skip virtual server cross-reference and the TLS/SSL endpoint "
+                         "inventory table (faster; profile attachment won't be reported)")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
@@ -62,6 +70,7 @@ def main(argv=None) -> int:
     verify_ssl = args.verify_ssl if args.verify_ssl is not None else bigip_cfg.get("verify_ssl", False)
     login_provider = args.login_provider or bigip_cfg.get("login_provider", "tmos")
     output_dir = args.output_dir or audit_cfg.get("output_dir", "./pqc_audit_output")
+    report_format = args.report_format or audit_cfg.get("report_format", "html")
     green_threshold = args.pass_threshold if args.pass_threshold is not None else float(audit_cfg.get("pass_threshold", 85.0))
     fail_on_tier = args.fail_on_tier or audit_cfg.get("fail_on_tier", "PQC_VULNERABLE")
 
@@ -91,13 +100,15 @@ def main(argv=None) -> int:
         login_provider=login_provider,
     )
 
+    evaluate_vs = not args.no_vs_lookup
+
     try:
         client.authenticate()
-        results = audit_device(
-            client,
-            green_threshold=green_threshold,
-            evaluate_virtual_servers=not args.no_vs_lookup,
-        )
+        # Single discovery pass — scoring and the TLS/SSL endpoint inventory
+        # table both read from this bundle instead of issuing duplicate GETs.
+        bundle = crypto_inventory.discover_all(client, evaluate_virtual_servers=evaluate_vs)
+        results = audit_device(bundle=bundle, green_threshold=green_threshold)
+        endpoint_rows = build_ssl_endpoint_rows(bundle) if evaluate_vs else []
     except AuthenticationError as exc:
         log.error(str(exc))
         return 1
@@ -109,9 +120,18 @@ def main(argv=None) -> int:
 
     if not results:
         log.warning("No client-ssl or server-ssl profiles were found on this device.")
+    if evaluate_vs and not endpoint_rows:
+        log.warning("No virtual servers with an SSL profile attached were found.")
 
-    report_path = generate_markdown_report(results, output_dir, device_hostname=host)
-    log.info("Report written to %s", report_path)
+    if report_format in ("html", "both"):
+        html_path = generate_html_report(results, endpoint_rows, output_dir, device_hostname=host)
+        log.info("HTML report written to %s", html_path)
+    if report_format in ("markdown", "both"):
+        md_path = generate_markdown_report(
+            results, output_dir, device_hostname=host,
+            endpoint_rows=endpoint_rows if evaluate_vs else None,
+        )
+        log.info("Markdown report written to %s", md_path)
 
     tier_order = ["PQC_VULNERABLE", "CLASSICAL_WEAK", "CLASSICAL_HARDENED", "PQC_READY"]
     fail_idx = tier_order.index(fail_on_tier)

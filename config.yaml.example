@@ -8,6 +8,9 @@ bigip:
 
 audit:
   output_dir: "../f5_pqc_audit_output"
+  report_format: "html"       # html | markdown | both — html is the primary,
+                               # executive-facing report (leads with the
+                               # TLS/SSL Endpoint Inventory table)
   pass_threshold: 85.0        # PQC-Ready tier lower bound (0-100)
   fail_on_tier: "PQC_VULNERABLE"   # Exit non-zero if any profile reaches this tier or worse
                                      # one of: PQC_VULNERABLE | CLASSICAL_WEAK | CLASSICAL_HARDENED

@@ -377,41 +377,48 @@ def _score_to_band(score: float, has_hard_trigger: bool, green_threshold: float)
 # ── Orchestration ─────────────────────────────────────────────────────────────────
 
 def audit_device(
-    client,
+    client=None,
     green_threshold: float = 85.0,
     evaluate_virtual_servers: bool = True,
+    bundle=None,
 ) -> List[PQCResult]:
     """
-    Discover and score every client-ssl and server-ssl profile on the
-    device. Imports are local to avoid a hard dependency between
+    Score every client-ssl and server-ssl profile on the device.
+
+    Pass a pre-fetched `crypto_inventory.CryptoDiscoveryBundle` via
+    `bundle` to reuse a discovery pass already done elsewhere (e.g. for
+    the SSL endpoint inventory table) instead of issuing duplicate GETs.
+    When `bundle` is omitted, `client` is required and discovery runs
+    here. Imports are local to avoid a hard dependency between
     crypto_inventory and pqc_auditor for callers that only need one.
     """
     from . import crypto_inventory as inv
 
-    client_profiles = inv.discover_client_ssl_profiles(client)
-    server_profiles = inv.discover_server_ssl_profiles(client)
-    certs = inv.discover_ssl_certs(client)
-    cipher_groups = inv.discover_cipher_groups(client)
+    if bundle is None:
+        if client is None:
+            raise ValueError("audit_device requires either `client` or a pre-fetched `bundle`.")
+        bundle = inv.discover_all(client, evaluate_virtual_servers=evaluate_virtual_servers)
 
-    cert_index = inv.index_certs_by_path(certs)
-    cipher_group_index = inv.index_cipher_groups_by_path(cipher_groups)
-
-    vs_list = inv.discover_virtual_servers(client) if evaluate_virtual_servers else None
+    vs_list = bundle.virtual_servers if bundle.virtual_servers_evaluated else None
 
     results: List[PQCResult] = []
-    for profile in client_profiles:
+    for profile in bundle.client_ssl_profiles:
         attached = (
             inv.profiles_using_cert(vs_list, profile.get("fullPath", profile.get("name", "")))
             if vs_list is not None else None
         )
-        results.append(score_ssl_profile(profile, "client", cert_index, cipher_group_index, attached, green_threshold))
+        results.append(score_ssl_profile(
+            profile, "client", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold
+        ))
 
-    for profile in server_profiles:
+    for profile in bundle.server_ssl_profiles:
         attached = (
             inv.profiles_using_cert(vs_list, profile.get("fullPath", profile.get("name", "")))
             if vs_list is not None else None
         )
-        results.append(score_ssl_profile(profile, "server", cert_index, cipher_group_index, attached, green_threshold))
+        results.append(score_ssl_profile(
+            profile, "server", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold
+        ))
 
     _log.info("Scored %d SSL profile(s) total.", len(results))
     return results
