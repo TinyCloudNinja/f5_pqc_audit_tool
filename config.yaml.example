@@ -1,0 +1,13 @@
+bigip:
+  host: "192.168.1.245"
+  username: "admin"
+  # password: NOT supported here — use the BIGIP_PASS environment variable
+  #            or the interactive prompt to avoid plaintext credentials on disk.
+  verify_ssl: false          # false = accept self-signed certs (default); true = enforce TLS
+  login_provider: "tmos"     # Change for RADIUS/LDAP/AD auth providers
+
+audit:
+  output_dir: "../f5_pqc_audit_output"
+  pass_threshold: 85.0        # PQC-Ready tier lower bound (0-100)
+  fail_on_tier: "PQC_VULNERABLE"   # Exit non-zero if any profile reaches this tier or worse
+                                     # one of: PQC_VULNERABLE | CLASSICAL_WEAK | CLASSICAL_HARDENED

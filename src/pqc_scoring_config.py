@@ -1,0 +1,245 @@
+"""
+Post-Quantum Cryptography (PQC) readiness scoring configuration for TLS
+profiles on F5 BIG-IP.
+
+All classification tables, weights, and band thresholds live here so the
+audit criteria can be tuned without touching scorer logic.
+
+Threat model this tool scores against:
+  1. "Harvest now, decrypt later" — traffic encrypted today with a
+     classical (non-PFS or RSA-key-exchange) cipher can be recorded and
+     decrypted retroactively once a cryptographically relevant quantum
+     computer exists. Forward-secret key exchange (ECDHE/DHE) narrows
+     that window; PQC/hybrid key exchange closes it.
+  2. Long-lived authentication — certificate signature algorithms and key
+     sizes matter because a forged signature undermines trust for as long
+     as the cert (and any cert chained from the same CA key) is valid.
+  3. Today's classical hygiene — most of what an audit finds *right now*
+     will be classical misconfiguration (legacy protocols, non-PFS
+     ciphers, weak keys), not PQC-hybrid adoption, since PQC/hybrid TLS
+     key exchange support is still rolling out. The scoring model weights
+     classical hygiene heavily and treats PQC-hybrid adoption as a
+     forward-looking, lower-weight signal today — but the config is
+     structured so that weighting can shift as PQC adoption matures.
+
+References: NIST SP 1800-38 (Migration to PQC), NIST FIPS 203/204/205
+(ML-KEM / ML-DSA / SLH-DSA), NSA CNSA 2.0 timeline.
+"""
+from __future__ import annotations
+
+from typing import Dict
+
+# ── Legacy / deprecated TLS protocol versions ───────────────────────────────────
+# Presence of any of these enabled on a profile is a hard trigger regardless of
+# cipher/key strength — they predate modern AEAD ciphers and PFS-only
+# enforcement, and several have known practical breaks (POODLE, BEAST).
+LEGACY_PROTOCOLS: frozenset = frozenset({"ssl3", "sslv3", "tls1", "tlsv1", "tls1_1", "tlsv1_1"})
+
+# TMOS client-ssl/server-ssl profiles express enabled protocols in one of two
+# shapes depending on version:
+#   (a) an `options` string list containing tokens like "no-sslv3",
+#       "no-tlsv1", "no-tlsv1.1" — protocol is DISABLED if its no-* token
+#       is present.
+#   (b) explicit per-version fields (`ssl3`, `tls1`, `tls1_1`, `tls1_2`,
+#       `tls1_3`) each set to "enabled"/"disabled".
+# crypto_inventory intentionally does not normalize this — the scorer reads
+# both shapes defensively (see pqc_auditor._enabled_legacy_protocols).
+OPTIONS_DISABLE_TOKENS: Dict = {
+    "ssl3": "no-sslv3",
+    "tls1": "no-tlsv1",
+    "tls1_1": "no-tlsv1.1",
+}
+
+# ── Cipher key-exchange classification ──────────────────────────────────────────
+# OpenSSL-style cipher suite name prefixes. A suite is forward-secret if it
+# negotiates an ephemeral key (ECDHE/DHE); static RSA key exchange
+# ("RSA-AES..." with no ECDHE/DHE prefix, or classic names like
+# "AES128-SHA") has no forward secrecy — the single long-term RSA key
+# decrypts every past session once broken, making it the highest-priority
+# harvest-now-decrypt-later exposure.
+FORWARD_SECRET_PREFIXES: tuple = ("ECDHE-", "DHE-", "TLS_AES_", "TLS_CHACHA20_")
+
+# TLS 1.3 cipher suite names (RFC 8446) are already PFS-only by construction
+# (key exchange is negotiated separately via supported_groups); they're
+# included in FORWARD_SECRET_PREFIXES above.
+
+# Known IANA-registered hybrid post-quantum key-exchange group names as
+# they appear in TLS supported_groups / F5 sslCiphers config on TMOS
+# releases that support them (TMOS 17.5+ with an OpenSSL 3.2+ PQC
+# provider). Names vary by vendor/version — extend this set as your fleet's
+# TMOS versions add more groups.
+PQC_HYBRID_GROUPS: frozenset = frozenset({
+    "x25519_mlkem768",
+    "x25519mlkem768",
+    "secp256r1_mlkem768",
+    "secp256r1mlkem768",
+    "secp384r1_mlkem1024",
+    "x25519_kyber768",  # pre-standardization draft name, some TMOS releases
+    "p256_kyber768",
+})
+
+# ── Certificate signature algorithm classification ──────────────────────────────
+WEAK_SIGNATURE_ALGOS: frozenset = frozenset({
+    "md5withrsaencryption", "md5", "md5rsa",
+    "sha1withrsaencryption", "sha1", "sha1rsa", "ecdsa-with-sha1",
+})
+CLASSICAL_SIGNATURE_ALGOS: frozenset = frozenset({
+    "sha256withrsaencryption", "sha384withrsaencryption", "sha512withrsaencryption",
+    "ecdsa-with-sha256", "ecdsa-with-sha384", "ecdsa-with-sha512",
+    "rsassapss",
+})
+# ML-DSA (FIPS 204, formerly Dilithium) / SLH-DSA (FIPS 205, formerly
+# SPHINCS+) — not yet deployed in mainstream BIG-IP fleets as of this
+# tool's initial version, included so the classifier recognizes them the
+# moment a device reports one instead of falling through to "unknown".
+PQC_SIGNATURE_ALGOS: frozenset = frozenset({
+    "ml-dsa-44", "ml-dsa-65", "ml-dsa-87",
+    "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "dilithium2", "dilithium3", "sphincsplus",
+})
+
+# ── Key size thresholds ──────────────────────────────────────────────────────────
+MIN_RSA_KEY_BITS: int = 2048     # below this: hard trigger (broken by classical brute force)
+RECOMMENDED_RSA_KEY_BITS: int = 3072  # CNSA 2.0 baseline for RSA through the transition period
+MIN_EC_KEY_BITS: int = 256
+
+# ── Status ladder ────────────────────────────────────────────────────────────────
+# Four bands, most-urgent first. Thresholds are inclusive, 0-100 Posture Score.
+PQC_SCORING_CONFIG: dict = {
+    "bands": [
+        {
+            "name": "PQC_VULNERABLE",
+            "label": "Vulnerable — Review Now",
+            "min": 0, "max": 39,
+            "color": "#dc3545", "emoji": "🔴",
+        },
+        {
+            "name": "CLASSICAL_WEAK",
+            "label": "Classical Hygiene Gaps — Review Soon",
+            "min": 40, "max": 64,
+            "color": "#fd7e14", "emoji": "🟠",
+        },
+        {
+            "name": "CLASSICAL_HARDENED",
+            "label": "Classically Hardened — No PQC Yet",
+            "min": 65, "max": 84,
+            "color": "#ffc107", "emoji": "🟡",
+        },
+        {
+            "name": "PQC_READY",
+            "label": "PQC-Hybrid Ready",
+            "min": 85, "max": 100,
+            "color": "#28a745", "emoji": "🟢",
+        },
+    ],
+
+    # Maximum Posture Score when any hard trigger fires.
+    "hard_trigger_cap": 39,
+
+    "hard_triggers": {
+        "LEGACY_PROTOCOL_ENABLED": {
+            "label": "Deprecated TLS/SSL protocol version enabled",
+            "description": (
+                "SSLv3, TLS 1.0, or TLS 1.1 is enabled on this profile. These "
+                "predate AEAD ciphers and PFS-only enforcement and have known "
+                "practical attacks (e.g. POODLE, BEAST)."
+            ),
+            "remediation": (
+                "Disable SSLv3/TLS1.0/TLS1.1 on the profile, leaving only "
+                "TLS 1.2 and TLS 1.3 enabled."
+            ),
+        },
+        "WEAK_RSA_KEY_SIZE": {
+            "label": "RSA key smaller than 2048 bits",
+            "description": (
+                "An RSA key below 2048 bits is within reach of classical "
+                "factoring resources today, independent of any quantum risk."
+            ),
+            "remediation": "Reissue the certificate with a 3072-bit (or larger) RSA key, or migrate to ECDSA P-384.",
+        },
+        "WEAK_SIGNATURE_ALGORITHM": {
+            "label": "Certificate signed with MD5 or SHA-1",
+            "description": (
+                "MD5 and SHA-1 signature algorithms have known collision "
+                "attacks; browsers and clients increasingly reject them."
+            ),
+            "remediation": "Reissue the certificate with a SHA-256 (or stronger) signature.",
+        },
+    },
+
+    "categories": {
+        "no_forward_secrecy": {
+            "label": "Non-PFS (static RSA key exchange) ciphers permitted",
+            "description": (
+                "The cipher configuration allows suites without ephemeral "
+                "key exchange (e.g. AES128-SHA). Traffic negotiated with "
+                "these suites can be decrypted retroactively if the server's "
+                "long-term RSA key is ever compromised — the primary "
+                "'harvest now, decrypt later' exposure."
+            ),
+            "remediation": (
+                "Restrict the cipher string/group to ECDHE- and TLS 1.3 "
+                "suites only; remove static-RSA suites entirely."
+            ),
+            "flat": 25,
+            "max_deduction": 25,
+        },
+        "classical_signature_only": {
+            "label": "Certificate uses a strong classical (non-PQC) signature algorithm",
+            "description": (
+                "SHA-256/384/512 with RSA or ECDSA is current best practice "
+                "but is not quantum-resistant; a sufficiently capable "
+                "quantum computer could eventually forge signatures under "
+                "this key. Informational for long-lived trust anchors."
+            ),
+            "remediation": (
+                "No action required today. Track NIST/CNSA 2.0 migration "
+                "timelines for when to begin issuing ML-DSA certificates "
+                "for long-lived trust anchors."
+            ),
+            "flat": 4,
+            "max_deduction": 4,
+        },
+        "rsa_key_below_recommended": {
+            "label": "RSA key below the 3072-bit CNSA 2.0 baseline",
+            "description": (
+                "The key is >= 2048 bits (not a hard failure) but below the "
+                "3072-bit baseline recommended for the CNSA 2.0 transition "
+                "period to extend the classical-security margin."
+            ),
+            "remediation": "Reissue with a 3072-bit RSA key or migrate to ECDSA P-384 at next renewal.",
+            "flat": 8,
+            "max_deduction": 8,
+        },
+        "no_pqc_hybrid_support": {
+            "label": "No PQC-hybrid key exchange group configured",
+            "description": (
+                "The profile does not advertise a hybrid post-quantum key "
+                "exchange group (e.g. X25519MLKEM768). This is expected for "
+                "most fleets today — treated as a low-weight, forward-looking "
+                "signal rather than a failure."
+            ),
+            "remediation": (
+                "Once your TMOS version and downstream clients support it, "
+                "add a PQC-hybrid group to the profile's supported groups / "
+                "cipher configuration."
+            ),
+            "flat": 6,
+            "max_deduction": 6,
+        },
+        "cert_metadata_unknown": {
+            "label": "Certificate key size or signature algorithm not reported by the API",
+            "description": (
+                "This TMOS version's ssl-cert object did not expose keySize "
+                "and/or signatureAlgorithm fields, so key-strength/signature "
+                "posture for this certificate could not be evaluated."
+            ),
+            "remediation": (
+                "Verify this certificate's key size and signature algorithm "
+                "manually (e.g. `tmsh list sys crypto key` / `openssl x509 "
+                "-text`) since the automated check could not confirm them."
+            ),
+            "flat": 3,
+            "max_deduction": 3,
+        },
+    },
+}

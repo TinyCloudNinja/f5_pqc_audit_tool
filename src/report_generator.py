@@ -1,0 +1,136 @@
+"""
+Markdown report generation for PQC audit results.
+"""
+from pathlib import Path
+from typing import List
+
+from .pqc_auditor import PQCResult
+from .utils import ensure_dir, iso_timestamp, sanitize_filename
+
+
+def _profile_section(result: PQCResult) -> str:
+    lines = []
+    lines.append(f"## {_emoji_for(result)} `{result.full_path}` ({result.profile_type}-ssl)")
+    lines.append("")
+    lines.append(f"**Posture Score:** {result.score:.1f} / 100 — **{result.tier_label}**")
+    if result.has_hard_triggers:
+        lines.append("")
+        lines.append("**Hard triggers:**")
+        for cb in result.circuit_breakers_triggered:
+            lines.append(f"- 🔴 {cb}")
+    lines.append("")
+
+    lines.append("**Protocol / cipher summary**")
+    lines.append("")
+    if result.protocol_detection == "unknown":
+        lines.append("- Protocol versions: *could not be determined from the API response for this TMOS version*")
+    elif result.legacy_protocols_enabled:
+        lines.append(f"- Legacy protocols enabled: {', '.join(result.legacy_protocols_enabled)}")
+    else:
+        lines.append("- No legacy protocol versions (SSLv3/TLS1.0/TLS1.1) enabled")
+
+    lines.append(f"- Cipher source: `{result.cipher_source}`")
+    if result.cipher_evaluation == "unknown":
+        lines.append("- Cipher forward-secrecy: *not automatically resolvable (macro/DEFAULT cipher string or unresolved cipher group — verify manually)*")
+    elif result.cipher_evaluation == "pfs_only":
+        lines.append("- Cipher forward-secrecy: all evaluated suites are forward-secret")
+    else:
+        lines.append(
+            f"- Cipher forward-secrecy: **{len(result.non_pfs_ciphers)} non-forward-secret suite(s)/rule(s)** present"
+        )
+    lines.append(f"- PQC-hybrid key exchange detected: {'yes' if result.pqc_hybrid_detected else 'no'}")
+    lines.append("")
+
+    if result.cert_findings:
+        lines.append("**Certificate chain**")
+        lines.append("")
+        lines.append("| Ref | Cert Path | Key Type | Key Bits | Signature Algorithm | Classification |")
+        lines.append("|---|---|---|---|---|---|")
+        for c in result.cert_findings:
+            lines.append(
+                f"| {c.ref_name} | `{c.cert_path or '—'}` | {c.key_type} | "
+                f"{c.key_bits if c.key_bits else '?'} | {c.signature_algorithm} | {c.classification} |"
+            )
+        lines.append("")
+
+    if result.attached_virtual_servers is not None:
+        if result.attached_virtual_servers:
+            lines.append(f"**Attached virtual servers:** {', '.join(result.attached_virtual_servers)}")
+        else:
+            lines.append("**Attached virtual servers:** none found — profile may be unused")
+        lines.append("")
+
+    if result.contributing_factors:
+        lines.append("**Findings**")
+        lines.append("")
+        lines.append("| Finding | Deduction | Remediation |")
+        lines.append("|---|---|---|")
+        for f in result.contributing_factors:
+            lines.append(f"| {f['label']}: {f['description']} | -{f['deduction']:.0f} | {f['remediation']} |")
+        lines.append("")
+    else:
+        lines.append("_No findings — profile is fully classically hardened with a PQC-hybrid group configured._")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _emoji_for(result: PQCResult) -> str:
+    from .pqc_scoring_config import PQC_SCORING_CONFIG
+    for band in PQC_SCORING_CONFIG["bands"]:
+        if band["name"] == result.tier:
+            return band["emoji"]
+    return "⚪"
+
+
+def generate_summary_table(results: List[PQCResult]) -> str:
+    lines = ["| Profile | Type | Score | Tier | Hard Triggers |", "|---|---|---|---|---|"]
+    for r in sorted(results, key=lambda x: x.score):
+        triggers = "; ".join(r.circuit_breakers_triggered) if r.circuit_breakers_triggered else "—"
+        lines.append(f"| `{r.full_path}` | {r.profile_type}-ssl | {r.score:.1f} | {_emoji_for(r)} {r.tier_label} | {triggers} |")
+    return "\n".join(lines)
+
+
+def generate_markdown_report(
+    results: List[PQCResult],
+    output_dir: str,
+    device_hostname: str = "",
+) -> Path:
+    """Write a single Markdown report covering every scored SSL profile."""
+    ensure_dir(output_dir)
+    ts = iso_timestamp()
+    n_total = len(results)
+    n_red = sum(1 for r in results if r.tier == "PQC_VULNERABLE")
+    n_amber = sum(1 for r in results if r.tier == "CLASSICAL_WEAK")
+    n_yellow = sum(1 for r in results if r.tier == "CLASSICAL_HARDENED")
+    n_green = sum(1 for r in results if r.tier == "PQC_READY")
+
+    parts = [
+        f"# PQC Readiness Audit Report",
+        "",
+        f"**Device:** {device_hostname or 'unknown'}  ",
+        f"**Generated:** {ts}  ",
+        f"**Profiles evaluated:** {n_total}",
+        "",
+        "## Summary",
+        "",
+        f"- 🔴 Vulnerable — Review Now: {n_red}",
+        f"- 🟠 Classical Hygiene Gaps: {n_amber}",
+        f"- 🟡 Classically Hardened (no PQC yet): {n_yellow}",
+        f"- 🟢 PQC-Hybrid Ready: {n_green}",
+        "",
+        generate_summary_table(results),
+        "",
+        "## Profile Detail",
+        "",
+    ]
+    for r in sorted(results, key=lambda x: x.score):
+        parts.append(_profile_section(r))
+
+    content = "\n".join(parts)
+    filename = f"PQC_audit_{sanitize_filename(device_hostname or 'device')}_{ts.replace(':', '')}.md"
+    out_path = Path(output_dir) / filename
+    out_path.write_text(content, encoding="utf-8")
+    return out_path

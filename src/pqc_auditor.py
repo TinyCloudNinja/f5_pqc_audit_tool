@@ -1,0 +1,417 @@
+"""
+PQC readiness scoring engine.
+
+Standalone posture scorer — unlike the WAF/Bot Defense auditors this tool
+was scaffolded from, there is no baseline-drift comparison here: a TLS
+profile's PQC readiness is evaluated against fixed classification rules
+(pqc_scoring_config), not against a peer "golden" profile on the device.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+from .pqc_scoring_config import (
+    CLASSICAL_SIGNATURE_ALGOS,
+    FORWARD_SECRET_PREFIXES,
+    LEGACY_PROTOCOLS,
+    MIN_EC_KEY_BITS,
+    MIN_RSA_KEY_BITS,
+    OPTIONS_DISABLE_TOKENS,
+    PQC_HYBRID_GROUPS,
+    PQC_SCORING_CONFIG,
+    PQC_SIGNATURE_ALGOS,
+    RECOMMENDED_RSA_KEY_BITS,
+    WEAK_SIGNATURE_ALGOS,
+)
+from .utils import get_logger, iso_timestamp
+
+_log = get_logger("pqc_auditor")
+
+
+@dataclass
+class CertFinding:
+    ref_name: str
+    cert_path: str
+    key_type: str = "unknown"          # rsa | ecdsa | unknown
+    key_bits: Optional[int] = None
+    signature_algorithm: str = "unknown"
+    classification: str = "unknown"    # weak | classical | pqc | unknown
+
+
+@dataclass
+class PQCResult:
+    name: str
+    full_path: str
+    partition: str
+    profile_type: str                  # "client" | "server"
+    timestamp: str = field(default_factory=iso_timestamp)
+
+    protocols_enabled: List[str] = field(default_factory=list)
+    legacy_protocols_enabled: List[str] = field(default_factory=list)
+    protocol_detection: str = "unknown"  # "options_list" | "explicit_fields" | "unknown"
+
+    cipher_source: str = "unknown"     # "cipherGroup" | "ciphers_string" | "unknown"
+    cipher_evaluation: str = "unknown"  # "pfs_only" | "mixed" | "non_pfs_only" | "unknown"
+    non_pfs_ciphers: List[str] = field(default_factory=list)
+    pqc_hybrid_detected: bool = False
+
+    cert_findings: List[CertFinding] = field(default_factory=list)
+    attached_virtual_servers: Optional[List[str]] = None  # None = not evaluated
+
+    score: float = 0.0
+    raw_score: float = 0.0
+    tier: str = ""
+    tier_label: str = ""
+    tier_color: str = ""
+    has_hard_triggers: bool = False
+    circuit_breakers_triggered: List[str] = field(default_factory=list)
+    contributing_factors: List[Dict] = field(default_factory=list)
+
+
+# ── Protocol detection ───────────────────────────────────────────────────────────
+
+def _enabled_legacy_protocols(profile: Dict) -> tuple:
+    """
+    Returns (legacy_enabled: list[str], detection_method: str).
+
+    Handles both TMOS config shapes:
+      (a) `options` list of "no-<proto>" disable tokens (protocol is
+          enabled unless its disable token is present)
+      (b) explicit per-protocol "enabled"/"disabled" fields
+    Falls back to "unknown" (empty list, method="unknown") when neither
+    shape is present — callers must not treat empty as "confirmed safe".
+    """
+    options = profile.get("options")
+    if isinstance(options, list) and options:
+        disabled = {opt.lower() for opt in options if isinstance(opt, str)}
+        legacy_enabled = [
+            proto for proto, disable_token in OPTIONS_DISABLE_TOKENS.items()
+            if disable_token not in disabled
+        ]
+        return legacy_enabled, "options_list"
+
+    explicit_fields = {"ssl3": "ssl3", "tls1": "tls1", "tls1_1": "tls1_1"}
+    found_any = any(f in profile for f in explicit_fields.values())
+    if found_any:
+        legacy_enabled = [
+            proto for proto, field_name in explicit_fields.items()
+            if str(profile.get(field_name, "disabled")).lower() == "enabled"
+        ]
+        return legacy_enabled, "explicit_fields"
+
+    return [], "unknown"
+
+
+# ── Cipher detection ──────────────────────────────────────────────────────────────
+
+def _classify_cipher_string(cipher_str: str) -> tuple:
+    """
+    Split an OpenSSL-style ':'-joined cipher string and classify each
+    suite as forward-secret or not.
+
+    Returns (evaluation, non_pfs_list, pqc_hybrid_detected). Cipher macro
+    strings that can't be resolved without TMOS's own cipher-string parser
+    (e.g. "DEFAULT", "!SSLv3:ECDHE+AES-GCM") yield evaluation="unknown" —
+    this tool does not attempt to reimplement TMOS's cipher macro
+    expansion.
+    """
+    if not cipher_str or cipher_str.strip().upper() in {"DEFAULT", "NATIVE", "COMPAT"}:
+        return "unknown", [], False
+
+    suites = [s.strip() for s in cipher_str.split(":") if s.strip()]
+    # A cipher string containing macro operators (!, +, @, -) beyond plain
+    # suite names is not reliably parseable without TMOS's resolver.
+    if any(any(ch in s for ch in "!+@") for s in suites):
+        return "unknown", [], False
+
+    # PQC-hybrid key-exchange group tokens (e.g. "x25519_mlkem768") are not
+    # cipher suite names — they're ephemeral KEM-based key exchange and are
+    # forward-secret by construction, so exclude them from the non-PFS check.
+    non_pfs = [
+        s for s in suites
+        if s.lower() not in PQC_HYBRID_GROUPS and not s.upper().startswith(FORWARD_SECRET_PREFIXES)
+    ]
+    pqc_hybrid = any(s.lower() in PQC_HYBRID_GROUPS for s in suites)
+    if not suites:
+        return "unknown", [], False
+    if non_pfs:
+        evaluation = "non_pfs_only" if len(non_pfs) == len(suites) else "mixed"
+    else:
+        evaluation = "pfs_only"
+    return evaluation, non_pfs, pqc_hybrid
+
+
+def _classify_cipher_group(group: Dict, group_index: Dict[str, Dict]) -> tuple:
+    """
+    Best-effort cipher group classification.
+
+    TMOS cipher groups compose via allow/exclude/require references to
+    cipher rules and other groups (arbitrarily nested). Fully resolving
+    that graph requires walking cipher/rule objects recursively; this
+    scaffold inspects only the group's direct `ordering`/`allow` rule
+    names for an obvious non-PFS rule (by name convention) and otherwise
+    reports "unknown" rather than guessing. Extend this if your fleet
+    relies on deeply nested custom cipher groups.
+    """
+    allow = group.get("allow", [])
+    # TMOS has been observed to return `allow` as either a plain list of
+    # {"name": ...} refs or an expanded {"items": [...]} subcollection —
+    # handle both rather than assuming one.
+    if isinstance(allow, dict):
+        allow = allow.get("items", [])
+    rule_names = [r.get("name", "") for r in allow if isinstance(r, dict)]
+    if not rule_names:
+        return "unknown", [], False
+    suspect_non_pfs = [n for n in rule_names if "rsa" in n.lower() and "ecdhe" not in n.lower() and "dhe" not in n.lower()]
+    pqc_hybrid = any(n.lower() in PQC_HYBRID_GROUPS for n in rule_names)
+    if suspect_non_pfs:
+        return "mixed", suspect_non_pfs, pqc_hybrid
+    return "unknown", [], pqc_hybrid
+
+
+# ── Cert classification ────────────────────────────────────────────────────────────
+
+def _classify_cert(ref_name: str, cert_path: str, cert_obj: Optional[Dict]) -> CertFinding:
+    finding = CertFinding(ref_name=ref_name, cert_path=cert_path)
+    if not cert_obj:
+        return finding
+
+    key_bits = cert_obj.get("keySize") or cert_obj.get("keyBits")
+    sig_algo_raw = str(cert_obj.get("signatureAlgorithm") or cert_obj.get("subjectSignatureAlgorithm") or "").lower()
+    key_type_raw = str(cert_obj.get("keyType") or "").lower()
+
+    finding.key_bits = int(key_bits) if isinstance(key_bits, (int, float, str)) and str(key_bits).isdigit() else None
+    finding.signature_algorithm = sig_algo_raw or "unknown"
+    finding.key_type = "rsa" if "rsa" in key_type_raw or "rsa" in sig_algo_raw else (
+        "ecdsa" if "ec" in key_type_raw or "ecdsa" in sig_algo_raw else "unknown"
+    )
+
+    if sig_algo_raw in PQC_SIGNATURE_ALGOS:
+        finding.classification = "pqc"
+    elif sig_algo_raw in WEAK_SIGNATURE_ALGOS:
+        finding.classification = "weak"
+    elif sig_algo_raw in CLASSICAL_SIGNATURE_ALGOS:
+        finding.classification = "classical"
+    else:
+        finding.classification = "unknown"
+
+    return finding
+
+
+def _resolve_cert_findings(profile: Dict, cert_index: Dict[str, Dict]) -> List[CertFinding]:
+    chain = profile.get("certKeyChain", [])
+    if not isinstance(chain, list):
+        return []
+    findings = []
+    for entry in chain:
+        cert_ref = entry.get("cert", "")
+        cert_obj = cert_index.get(cert_ref) or cert_index.get(cert_ref.lstrip("/"))
+        findings.append(_classify_cert(entry.get("name", "default"), cert_ref, cert_obj))
+    return findings
+
+
+# ── Scoring ────────────────────────────────────────────────────────────────────────
+
+def score_ssl_profile(
+    profile: Dict,
+    profile_type: str,
+    cert_index: Dict[str, Dict],
+    cipher_group_index: Dict[str, Dict],
+    attached_virtual_servers: Optional[List[str]] = None,
+    green_threshold: float = 85.0,
+) -> PQCResult:
+    full_path = profile.get("fullPath", profile.get("name", "unknown"))
+    partition = full_path.strip("/").split("/")[0] if full_path != "unknown" else "Common"
+
+    result = PQCResult(
+        name=profile.get("name", "unknown"),
+        full_path=full_path,
+        partition=partition,
+        profile_type=profile_type,
+        attached_virtual_servers=attached_virtual_servers,
+    )
+
+    legacy_enabled, detection_method = _enabled_legacy_protocols(profile)
+    result.legacy_protocols_enabled = legacy_enabled
+    result.protocol_detection = detection_method
+
+    cipher_group_path = profile.get("cipherGroup")
+    if cipher_group_path and cipher_group_path in cipher_group_index:
+        result.cipher_source = "cipherGroup"
+        evaluation, non_pfs, pqc_hybrid = _classify_cipher_group(
+            cipher_group_index[cipher_group_path], cipher_group_index
+        )
+    else:
+        result.cipher_source = "ciphers_string"
+        evaluation, non_pfs, pqc_hybrid = _classify_cipher_string(profile.get("ciphers", ""))
+    result.cipher_evaluation = evaluation
+    result.non_pfs_ciphers = non_pfs
+    result.pqc_hybrid_detected = pqc_hybrid
+
+    result.cert_findings = _resolve_cert_findings(profile, cert_index)
+
+    _compute_score(result, green_threshold)
+    return result
+
+
+def _compute_score(result: PQCResult, green_threshold: float) -> None:
+    cfg = PQC_SCORING_CONFIG
+    cats = cfg["categories"]
+    hard_trigger_cap = int(cfg["hard_trigger_cap"])
+
+    hard_trigger_keys: List[str] = []
+    contributing: List[Dict] = []
+    total_deduction = 0.0
+
+    def _add(cat_key: str, deduction: float, description: str) -> None:
+        nonlocal total_deduction
+        cat_cfg = cats[cat_key]
+        total_deduction += deduction
+        contributing.append({
+            "category": cat_key,
+            "label": cat_cfg["label"],
+            "description": description or cat_cfg["description"],
+            "remediation": cat_cfg["remediation"],
+            "deduction": deduction,
+        })
+
+    # ── Hard triggers ─────────────────────────────────────────────────────────
+    if result.legacy_protocols_enabled:
+        hard_trigger_keys.append("LEGACY_PROTOCOL_ENABLED")
+
+    weak_key_certs = [c for c in result.cert_findings if c.key_bits and c.key_type == "rsa" and c.key_bits < MIN_RSA_KEY_BITS]
+    if weak_key_certs:
+        hard_trigger_keys.append("WEAK_RSA_KEY_SIZE")
+
+    weak_sig_certs = [c for c in result.cert_findings if c.classification == "weak"]
+    if weak_sig_certs:
+        hard_trigger_keys.append("WEAK_SIGNATURE_ALGORITHM")
+
+    # ── Standalone signals ────────────────────────────────────────────────────
+    if result.cipher_evaluation in ("non_pfs_only", "mixed"):
+        n = len(result.non_pfs_ciphers)
+        _add(
+            "no_forward_secrecy",
+            float(cats["no_forward_secrecy"]["flat"]),
+            f"{n} non-forward-secret cipher suite(s)/rule(s) permitted: "
+            f"{', '.join(result.non_pfs_ciphers[:5])}" + (" …" if n > 5 else ""),
+        )
+
+    recommended_gap_certs = [
+        c for c in result.cert_findings
+        if c.key_bits and c.key_type == "rsa" and MIN_RSA_KEY_BITS <= c.key_bits < RECOMMENDED_RSA_KEY_BITS
+    ]
+    if recommended_gap_certs:
+        _add(
+            "rsa_key_below_recommended",
+            float(cats["rsa_key_below_recommended"]["flat"]),
+            f"{len(recommended_gap_certs)} certificate(s) using {recommended_gap_certs[0].key_bits}-bit RSA.",
+        )
+
+    classical_sig_certs = [c for c in result.cert_findings if c.classification == "classical"]
+    if classical_sig_certs:
+        _add(
+            "classical_signature_only",
+            float(cats["classical_signature_only"]["flat"]),
+            f"{len(classical_sig_certs)} certificate(s) signed with a strong classical algorithm "
+            f"({classical_sig_certs[0].signature_algorithm}).",
+        )
+
+    unknown_certs = [c for c in result.cert_findings if c.classification == "unknown" and c.cert_path]
+    if unknown_certs:
+        _add(
+            "cert_metadata_unknown",
+            float(cats["cert_metadata_unknown"]["flat"]),
+            f"{len(unknown_certs)} certificate(s) had no keySize/signatureAlgorithm reported by the API.",
+        )
+
+    if not result.pqc_hybrid_detected:
+        _add(
+            "no_pqc_hybrid_support",
+            float(cats["no_pqc_hybrid_support"]["flat"]),
+            "No PQC-hybrid key exchange group detected in the cipher configuration.",
+        )
+
+    raw_score = max(0.0, round(100.0 - total_deduction, 1))
+    final_score = raw_score if not hard_trigger_keys else min(raw_score, float(hard_trigger_cap))
+
+    # The top band is named/labeled around PQC-hybrid readiness — a profile
+    # must not be able to reach it purely on classical hygiene. Cap below
+    # the PQC_READY floor whenever no hybrid group was actually detected.
+    if not result.pqc_hybrid_detected:
+        final_score = min(final_score, float(green_threshold) - 1.0)
+
+    tier = _score_to_band(final_score, bool(hard_trigger_keys), green_threshold)
+
+    contributing.sort(key=lambda x: x["deduction"], reverse=True)
+
+    trigger_cfg = cfg.get("hard_triggers", {})
+    result.circuit_breakers_triggered = [trigger_cfg[k]["label"] for k in hard_trigger_keys]
+    result.has_hard_triggers = bool(hard_trigger_keys)
+    result.raw_score = raw_score
+    result.score = final_score
+    result.tier = tier["name"]
+    result.tier_label = tier["label"]
+    result.tier_color = tier["color"]
+    result.contributing_factors = contributing
+
+
+def _score_to_band(score: float, has_hard_trigger: bool, green_threshold: float) -> Dict:
+    bands = [dict(b) for b in PQC_SCORING_CONFIG["bands"]]
+    if green_threshold != 85.0:
+        g_min = max(0, min(100, green_threshold))
+        for band in bands:
+            if band["name"] == "PQC_READY":
+                band["min"] = g_min
+            if band["name"] == "CLASSICAL_HARDENED":
+                band["max"] = max(64, g_min - 1)
+    chosen = bands[0]
+    for band in bands:
+        if band["min"] <= score <= band["max"]:
+            chosen = band
+            break
+    return chosen
+
+
+# ── Orchestration ─────────────────────────────────────────────────────────────────
+
+def audit_device(
+    client,
+    green_threshold: float = 85.0,
+    evaluate_virtual_servers: bool = True,
+) -> List[PQCResult]:
+    """
+    Discover and score every client-ssl and server-ssl profile on the
+    device. Imports are local to avoid a hard dependency between
+    crypto_inventory and pqc_auditor for callers that only need one.
+    """
+    from . import crypto_inventory as inv
+
+    client_profiles = inv.discover_client_ssl_profiles(client)
+    server_profiles = inv.discover_server_ssl_profiles(client)
+    certs = inv.discover_ssl_certs(client)
+    cipher_groups = inv.discover_cipher_groups(client)
+
+    cert_index = inv.index_certs_by_path(certs)
+    cipher_group_index = inv.index_cipher_groups_by_path(cipher_groups)
+
+    vs_list = inv.discover_virtual_servers(client) if evaluate_virtual_servers else None
+
+    results: List[PQCResult] = []
+    for profile in client_profiles:
+        attached = (
+            inv.profiles_using_cert(vs_list, profile.get("fullPath", profile.get("name", "")))
+            if vs_list is not None else None
+        )
+        results.append(score_ssl_profile(profile, "client", cert_index, cipher_group_index, attached, green_threshold))
+
+    for profile in server_profiles:
+        attached = (
+            inv.profiles_using_cert(vs_list, profile.get("fullPath", profile.get("name", "")))
+            if vs_list is not None else None
+        )
+        results.append(score_ssl_profile(profile, "server", cert_index, cipher_group_index, attached, green_threshold))
+
+    _log.info("Scored %d SSL profile(s) total.", len(results))
+    return results
