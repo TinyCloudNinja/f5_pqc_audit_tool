@@ -35,11 +35,25 @@ A single BIG-IP virtual server can carry **multiple client-ssl profiles**
 profiles** (re-encryption to different backend pools); the table expands
 that into one row per (virtual server, client-ssl profile, certificate)
 combination rather than collapsing a multi-cert VS into one ambiguous row.
-Columns: Virtual Server, Partition, Virtual IP, Port, Client SSL Profile,
-Client TLS Versions, Client Cipher String, Client Cipher Group, Server SSL
-Profile(s), Server TLS Versions, Server Cipher String(s), Server Cipher
-Group(s), Cert Ref, Certificate Subject, Certificate SAN, Cert Expiration,
-Days Remaining.
+Columns: Status, Virtual Server, Partition, Virtual IP, Port, Client SSL
+Profile, Client TLS Versions, Client Cipher String, Client Cipher Group,
+Client PQC Status, Server SSL Profile(s), Server TLS Versions, Server
+Cipher String(s), Server Cipher Group(s), Server PQC Status, Cert Ref,
+Certificate Subject, Certificate SAN, Cert Expiration, Days Remaining.
+
+**The leading Status column is a colored compliance ball** (🔴/🟠/🟡/🟢),
+joined from the same `PQCResult` the per-profile detail view and PQC
+Posture Summary use — not re-derived separately — so it always agrees
+with that profile's actual computed tier: 🔴 Vulnerable — Review Now,
+🟠 Classical Hygiene Gaps, 🟡 Classically Hardened (no PQC yet), 🟢
+PQC-Hybrid Ready. It reflects the row's client-ssl profile (the TLS
+termination point most reviewers care about), or the server-ssl profile
+for a server-ssl-only row (internal re-encryption path with no
+client-side termination). The whole row is also lightly tinted to match,
+so a reviewer can scan the full table for red/amber rows without reading
+every cell. A ball reads gray/"Not scored" only if the report was built
+by calling `build_ssl_endpoint_rows()` without the corresponding
+`audit_device()` results — the CLI (`src/main.py`) always supplies both.
 
 **Cipher String and Cipher Group are reported separately, for both
 client-ssl and server-ssl**, rather than only whichever one is "active".

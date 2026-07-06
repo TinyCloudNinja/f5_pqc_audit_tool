@@ -114,9 +114,13 @@ def _profile_section(result: PQCResult) -> str:
 
 
 def _emoji_for(result: PQCResult) -> str:
+    return _tier_emoji_for_name(result.tier)
+
+
+def _tier_emoji_for_name(tier_name: str) -> str:
     from .pqc_scoring_config import PQC_SCORING_CONFIG
     for band in PQC_SCORING_CONFIG["bands"]:
-        if band["name"] == result.tier:
+        if band["name"] == tier_name:
             return band["emoji"]
     return "⚪"
 
@@ -133,15 +137,16 @@ def _endpoint_inventory_table(rows: List[SSLEndpointRow]) -> str:
     if not rows:
         return "_No virtual servers with a client-ssl or server-ssl profile attached were found._"
     lines = [
-        "| Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
+        "| Status | Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
         "Client TLS Versions | Client Cipher String | Client Cipher Group | Client PQC Status | "
         "Server SSL Profile(s) | Server TLS Versions | Server Cipher String(s) | Server Cipher Group(s) | Server PQC Status | "
         "Cert Ref | Certificate Subject | Certificate SAN | Cert Expiration | Days Remaining |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
+        status = f"{_tier_emoji_for_name(r.compliance_tier)} {r.compliance_label}"
         lines.append(
-            f"| {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
+            f"| {status} | {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
             f"{r.client_ssl_profile} | {r.client_tls_versions} | `{r.client_cipher_string}` | `{r.client_cipher_group}` | {r.client_pqc_status} | "
             f"{r.server_ssl_profiles} | {r.server_tls_versions} | `{r.server_cipher_strings}` | `{r.server_cipher_groups}` | {r.server_pqc_status} | "
             f"{r.cert_ref} | {r.cert_subject} | {r.cert_san} | {r.cert_expiration} | {r.cert_days_remaining} |"

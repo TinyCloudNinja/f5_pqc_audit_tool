@@ -61,6 +61,16 @@ class SSLEndpointRow:
     cert_expiration: str
     cert_days_remaining: str
 
+    # Sourced from the same PQCResult the profile-detail view/summary table
+    # use (pqc_auditor.audit_device output) — not re-derived here, so the
+    # status ball always agrees with that profile's actual posture score/tier.
+    # Reflects the client-ssl profile when one is attached (the TLS
+    # termination point most reviewers care about), else the server-ssl
+    # profile for a server-ssl-only row. "UNKNOWN" when no `results` were
+    # supplied to build_ssl_endpoint_rows().
+    compliance_tier: str = "UNKNOWN"
+    compliance_label: str = "Not scored"
+
 
 # ── Destination parsing ────────────────────────────────────────────────────────
 
@@ -182,16 +192,40 @@ def _matched_profiles(refs: List[Dict], vs_partition: str, index: Dict[str, Dict
     return matched
 
 
+def _index_results_by_profile(results) -> Dict[tuple, "object"]:
+    """Keyed by (full_path, profile_type) — a client-ssl and server-ssl
+    profile can share the same fullPath string if they happen to share a
+    name, so profile_type disambiguates."""
+    return {(r.full_path, r.profile_type): r for r in (results or [])}
+
+
+def _compliance_from_result(result) -> tuple:
+    """Returns (tier, label) for a resolved PQCResult, or the "not scored"
+    default when no result was found (e.g. `results` wasn't passed in)."""
+    if result is None:
+        return "UNKNOWN", "Not scored"
+    return result.tier, result.tier_label
+
+
 # ── Row construction ──────────────────────────────────────────────────────────────
 
-def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndpointRow]:
+def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle", results=None) -> List[SSLEndpointRow]:
     """
     One row per (virtual server, client-ssl profile, certificate) triple.
+
+    `results` (optional): the `pqc_auditor.audit_device()` output for the
+    same bundle. When supplied, each row's `compliance_tier`/
+    `compliance_label` reflect that profile's actual computed posture tier
+    (single source of truth — not re-derived from display strings here),
+    so the status ball always agrees with the profile-detail view. Omit it
+    to get rows with `compliance_tier="UNKNOWN"` (e.g. for callers that
+    only need the raw inventory, not a compliance view).
     Virtual servers with no client-ssl or server-ssl profile attached at
     all are excluded — this table is specifically the TLS/SSL endpoint
     inventory, not a full VS inventory.
     """
     rows: List[SSLEndpointRow] = []
+    results_index = _index_results_by_profile(results)
 
     for vs in bundle.virtual_servers:
         vs_name = str(vs.get("name") or "unknown")
@@ -220,6 +254,8 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                 client_cipher_string = _cipher_string_display(profile)
                 client_cipher_group = _cipher_group_display(profile)
                 client_pqc_status = _pqc_status_display(profile, bundle.cipher_group_index, bundle.cipher_rule_index)
+                client_full_path = profile.get("fullPath", profile.get("name", "unknown"))
+                tier, label = _compliance_from_result(results_index.get((client_full_path, "client")))
 
                 chain = profile.get("certKeyChain") or []
                 if not isinstance(chain, list) or not chain:
@@ -236,6 +272,7 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                         client_cipher_string, client_cipher_group, client_pqc_status,
                         server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                         "—", "No certificate configured", "No certificate configured", "—", "—",
+                        compliance_tier=tier, compliance_label=label,
                     ))
                     continue
                 for entry in chain:
@@ -250,15 +287,22 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                         client_cipher_string, client_cipher_group, client_pqc_status,
                         server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                         entry.get("name", "default"), subject, san, expiration, days_remaining,
+                        compliance_tier=tier, compliance_label=label,
                     ))
         else:
             # Server-ssl only: no client-side TLS termination on this VS
             # (e.g. an internal re-encryption-only path). Uncommon but valid.
+            server_result = None
+            if matched_server:
+                first_server_path = matched_server[0].get("fullPath", matched_server[0].get("name", "unknown"))
+                server_result = results_index.get((first_server_path, "server"))
+            tier, label = _compliance_from_result(server_result)
             rows.append(SSLEndpointRow(
                 vs_name, vs_partition, vs_full, virtual_ip, port,
                 "—", "—", "—", "—", "—",
                 server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                 "—", "—", "—", "—", "—",
+                compliance_tier=tier, compliance_label=label,
             ))
 
     rows.sort(key=lambda r: (r.vs_partition.lower(), r.vs_name.lower(), r.client_ssl_profile.lower()))

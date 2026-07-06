@@ -120,7 +120,7 @@ def main(argv=None) -> int:
         )
         log.info("Partitions scanned: %s", ", ".join(bundle.partitions_scanned) or "(none discovered)")
         results = audit_device(bundle=bundle, green_threshold=green_threshold)
-        endpoint_rows = build_ssl_endpoint_rows(bundle) if evaluate_vs else []
+        endpoint_rows = build_ssl_endpoint_rows(bundle, results=results) if evaluate_vs else []
     except AuthenticationError as exc:
         log.error(str(exc))
         return 1

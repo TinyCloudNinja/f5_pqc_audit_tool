@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from src.crypto_inventory import CryptoDiscoveryBundle
+from src.pqc_auditor import PQCResult
 from src.ssl_endpoint_inventory import build_ssl_endpoint_rows, parse_destination
 
 
@@ -461,3 +462,99 @@ def test_cert_expiration_unknown_when_no_expiration_field():
     assert len(rows) == 1
     assert "Unknown" in rows[0].cert_expiration
     assert "Unknown" in rows[0].cert_days_remaining
+
+
+# ── Compliance status ball (joins the row to its real PQCResult) ────────────────
+
+def test_compliance_unknown_when_no_results_supplied():
+    vs = _vs("noresults-vs", "/Common/10.1.1.30:443", [
+        {"name": "noresults-clientssl", "fullPath": "/Common/noresults-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/noresults-clientssl": {"name": "noresults-clientssl", "fullPath": "/Common/noresults-clientssl"},
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert rows[0].compliance_tier == "UNKNOWN"
+    assert rows[0].compliance_label == "Not scored"
+
+
+def test_compliance_reflects_matching_client_ssl_pqc_result():
+    vs = _vs("scored-vs", "/Common/10.1.1.31:443", [
+        {"name": "scored-clientssl", "fullPath": "/Common/scored-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/scored-clientssl": {"name": "scored-clientssl", "fullPath": "/Common/scored-clientssl"},
+        },
+    )
+    result = PQCResult(
+        name="scored-clientssl", full_path="/Common/scored-clientssl",
+        partition="Common", profile_type="client",
+    )
+    result.tier = "PQC_VULNERABLE"
+    result.tier_label = "Vulnerable — Review Now"
+
+    rows = build_ssl_endpoint_rows(bundle, results=[result])
+
+    assert len(rows) == 1
+    assert rows[0].compliance_tier == "PQC_VULNERABLE"
+    assert rows[0].compliance_label == "Vulnerable — Review Now"
+
+
+def test_compliance_reflects_server_ssl_result_when_no_client_ssl_attached():
+    vs = _vs("server-only-vs", "/Common/10.1.1.32:443", [
+        {"name": "server-only-serverssl", "fullPath": "/Common/server-only-serverssl", "context": "serverside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        server_ssl_index={
+            "/Common/server-only-serverssl": {"name": "server-only-serverssl", "fullPath": "/Common/server-only-serverssl"},
+        },
+    )
+    result = PQCResult(
+        name="server-only-serverssl", full_path="/Common/server-only-serverssl",
+        partition="Common", profile_type="server",
+    )
+    result.tier = "PQC_READY"
+    result.tier_label = "PQC-Hybrid Ready"
+
+    rows = build_ssl_endpoint_rows(bundle, results=[result])
+
+    assert len(rows) == 1
+    assert rows[0].client_ssl_profile == "—"
+    assert rows[0].compliance_tier == "PQC_READY"
+    assert rows[0].compliance_label == "PQC-Hybrid Ready"
+
+
+def test_compliance_disambiguates_client_and_server_results_sharing_a_full_path():
+    # A client-ssl and server-ssl profile can coincidentally share a
+    # fullPath string (same partition + name, different profile type) —
+    # the (full_path, profile_type) key must not conflate them.
+    vs = _vs("shared-name-vs", "/Common/10.1.1.33:443", [
+        {"name": "shared", "fullPath": "/Common/shared", "context": "clientside"},
+        {"name": "shared", "fullPath": "/Common/shared", "context": "serverside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={"/Common/shared": {"name": "shared", "fullPath": "/Common/shared"}},
+        server_ssl_index={"/Common/shared": {"name": "shared", "fullPath": "/Common/shared"}},
+    )
+    client_result = PQCResult(name="shared", full_path="/Common/shared", partition="Common", profile_type="client")
+    client_result.tier = "PQC_VULNERABLE"
+    client_result.tier_label = "Vulnerable — Review Now"
+    server_result = PQCResult(name="shared", full_path="/Common/shared", partition="Common", profile_type="server")
+    server_result.tier = "PQC_READY"
+    server_result.tier_label = "PQC-Hybrid Ready"
+
+    rows = build_ssl_endpoint_rows(bundle, results=[client_result, server_result])
+
+    assert len(rows) == 1
+    # The row's status ball reflects the client-ssl side, per docstring.
+    assert rows[0].compliance_tier == "PQC_VULNERABLE"

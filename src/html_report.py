@@ -51,11 +51,23 @@ def _tier_css_class(tier_name: str) -> str:
 # ── TLS/SSL Endpoint Inventory table (primary section) ───────────────────────────
 
 _ENDPOINT_HEADERS = [
+    "Status",
     "Virtual Server", "Partition", "Virtual IP", "Port",
     "Client SSL Profile", "Client TLS Versions", "Client Cipher String", "Client Cipher Group", "Client PQC Status",
     "Server SSL Profile(s)", "Server TLS Versions", "Server Cipher String(s)", "Server Cipher Group(s)", "Server PQC Status",
     "Cert Ref", "Certificate Subject", "Certificate SAN", "Cert Expiration", "Days Remaining",
 ]
+
+
+def _status_ball_cell(tier: str, label: str) -> str:
+    css_class = _tier_css_class(tier)
+    title = _esc(label)
+    if not css_class:
+        return f"<td><span class='status-ball status-ball-unknown' title='{title}' aria-label='{title}'></span> <span class='status-ball-label'>{_esc(label)}</span></td>"
+    return (
+        f"<td><span class='status-ball {css_class}' title='{title}' aria-label='{title}'></span> "
+        f"<span class='status-ball-label'>{_esc(label)}</span></td>"
+    )
 
 
 def _build_endpoint_table(rows: List[SSLEndpointRow]) -> str:
@@ -76,9 +88,12 @@ def _build_endpoint_table(rows: List[SSLEndpointRow]) -> str:
             r.server_ssl_profiles, r.server_tls_versions, r.server_cipher_strings, r.server_cipher_groups, r.server_pqc_status,
             r.cert_ref, r.cert_subject, r.cert_san, r.cert_expiration, r.cert_days_remaining,
         ]
-        tds = "".join(f"<td>{_esc(c)}</td>" for c in cells)
+        tds = _status_ball_cell(r.compliance_tier, r.compliance_label)
+        tds += "".join(f"<td>{_esc(c)}</td>" for c in cells)
         tds += "<td class='no-export'><button type='button' class='btn-row-copy' title='Copy this row (tab-separated, paste into Excel)'>Copy row</button></td>"
-        body_rows.append(f"<tr>{tds}</tr>")
+        row_cls = _tier_css_class(r.compliance_tier)
+        row_cls_attr = f" class='{row_cls}'" if row_cls else ""
+        body_rows.append(f"<tr{row_cls_attr}>{tds}</tr>")
 
     return (
         "<div class='table-scroll'>"
@@ -96,7 +111,13 @@ def _build_endpoints_section(rows: List[SSLEndpointRow]) -> str:
         "<h2>TLS/SSL Endpoint Inventory</h2>"
         "<p class='muted'>Every virtual server with a client-ssl and/or server-ssl profile attached. "
         "A virtual server with multiple client-ssl profiles (SNI) or multiple certificates in a "
-        "profile's certificate/key chain gets one row per certificate served.</p>"
+        "profile's certificate/key chain gets one row per certificate served. The <strong>Status</strong> "
+        "ball reflects that row's client-ssl profile posture tier (server-ssl profile when a row has no "
+        "client-ssl side) from the PQC Posture Summary: "
+        "<span class='status-ball tier-red'></span> Vulnerable — Review Now, "
+        "<span class='status-ball tier-amber'></span> Classical Hygiene Gaps, "
+        "<span class='status-ball tier-yellow'></span> Classically Hardened (no PQC yet), "
+        "<span class='status-ball tier-green'></span> PQC-Hybrid Ready.</p>"
         "<div class='toolbar'>"
         "<input type='search' id='endpoint-filter' class='filter-input' placeholder='Filter by VS name, IP, cert subject/SAN…' aria-label='Filter endpoint table'>"
         "<button type='button' class='btn btn-copy-table' data-table='endpoint-table' title='Copy the whole table (tab-separated, paste into Excel)'>Copy table</button>"
@@ -443,6 +464,13 @@ tr.tier-green{background:#d4edda}
 .pill.tier-amber{background:#fd7e14;color:#fff}
 .pill.tier-yellow{background:#ffc107;color:#000}
 .pill.tier-green{background:#28a745;color:#fff}
+.status-ball{display:inline-block;width:11px;height:11px;border-radius:50%;vertical-align:middle;box-shadow:0 0 0 1px rgba(0,0,0,.15) inset}
+.status-ball.tier-red{background:#dc3545}
+.status-ball.tier-amber{background:#fd7e14}
+.status-ball.tier-yellow{background:#ffc107}
+.status-ball.tier-green{background:#28a745}
+.status-ball-unknown{background:#adb5bd}
+.status-ball-label{font-size:11px;color:#555;vertical-align:middle;white-space:nowrap}
 .legacy-policy-panel{margin-top:10px;border:1px solid #d9dfea;border-radius:6px;background:#fff;padding:12px 16px}
 .meta-card{background:#f8fafe;border:1px solid #e6e9f0;border-radius:6px;padding:12px;margin:10px 0}
 .meta-card table{border-collapse:collapse;width:100%}
