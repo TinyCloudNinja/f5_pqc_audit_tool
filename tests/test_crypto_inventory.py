@@ -95,6 +95,29 @@ def test_discover_partitions_returns_empty_on_error_not_raise():
     assert discover_partitions(client) == []
 
 
+def test_discover_partitions_real_auth_partition_payload():
+    # Exact response captured from a live BIG-IP 17.5.1.5 GET against
+    # /mgmt/tm/auth/partition (not /mgmt/tm/sys/partition, as originally
+    # assumed). Note fullPath here is the bare name with no leading slash
+    # ("AWS", "Common") — discover_partitions reads `name`, not fullPath,
+    # so this shape doesn't need special handling, but it's worth locking
+    # in as a regression fixture.
+    real_payload = [
+        {
+            "kind": "tm:auth:partition:partitionstate", "name": "AWS", "fullPath": "AWS",
+            "generation": 1, "selfLink": "https://localhost/mgmt/tm/auth/partition/AWS?ver=17.5.1.5",
+            "defaultRouteDomain": 0,
+        },
+        {
+            "kind": "tm:auth:partition:partitionstate", "name": "Common", "fullPath": "Common",
+            "generation": 0, "selfLink": "https://localhost/mgmt/tm/auth/partition/Common?ver=17.5.1.5",
+            "defaultRouteDomain": 0, "description": "Repository for system objects and shared objects.",
+        },
+    ]
+    client = FakeClient({PARTITION_PATH: real_payload})
+    assert discover_partitions(client) == ["AWS", "Common"]
+
+
 # ── Client-side partition filtering ─────────────────────────────────────────────
 
 def test_discover_client_ssl_profiles_unfiltered_returns_all_partitions():

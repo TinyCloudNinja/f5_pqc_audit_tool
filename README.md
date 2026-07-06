@@ -79,7 +79,7 @@ does not restrict collection GETs to a "current partition" the way the
 `tmsh` shell prompt does — so this is covered by default with no extra
 flags. On top of that, every run:
 
-- Enumerates the device's partitions (`/mgmt/tm/sys/partition`) and
+- Enumerates the device's partitions (`/mgmt/tm/auth/partition`) and
   records exactly which ones were in scope — shown in the report's Run
   Info panel.
 - Cross-checks which partitions actually turned up SSL-related objects

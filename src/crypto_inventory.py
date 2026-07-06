@@ -48,7 +48,11 @@ CIPHER_GROUP_PATH = "/mgmt/tm/ltm/cipher/group"
 CRYPTO_CERT_PATH = "/mgmt/tm/sys/crypto/cert"
 CRYPTO_KEY_PATH = "/mgmt/tm/sys/crypto/key"
 VIRTUAL_PATH = "/mgmt/tm/ltm/virtual"
-PARTITION_PATH = "/mgmt/tm/sys/partition"
+# Confirmed against a live BIG-IP 17.5.1.5 GET response — the partition
+# collection lives under `auth`, not `sys` as originally assumed, and each
+# item's `fullPath` is the bare partition name with no leading slash
+# (e.g. "AWS", "Common") — unlike every other object type in this module.
+PARTITION_PATH = "/mgmt/tm/auth/partition"
 
 _UNKNOWN = "Unknown — not reported by API"
 
@@ -83,7 +87,7 @@ def _filter_by_partition(items: List[Dict], partition_filter: Optional[Iterable[
 
 def discover_partitions(client: BigIPClient) -> List[str]:
     """
-    Enumerate every partition defined on the device (GET /mgmt/tm/sys/partition).
+    Enumerate every partition defined on the device (GET /mgmt/tm/auth/partition).
 
     Used for coverage reporting/cross-checking and as the default
     `--partitions` universe, not for per-partition looping — see module
@@ -327,7 +331,7 @@ class CryptoDiscoveryBundle:
     server_ssl_index: Dict[str, Dict] = field(default_factory=dict)
 
     # Partition coverage bookkeeping (see module docstring).
-    partitions_available: List[str] = field(default_factory=list)   # from /mgmt/tm/sys/partition; [] = could not enumerate
+    partitions_available: List[str] = field(default_factory=list)   # from /mgmt/tm/auth/partition; [] = could not enumerate
     partitions_scanned: List[str] = field(default_factory=list)     # effective scope for this run
     partitions_without_ssl_objects: List[str] = field(default_factory=list)  # informational, not necessarily an error
 
@@ -342,7 +346,7 @@ def discover_all(
 
     `partitions`, if given, restricts the run to that allowlist (mirrors
     the sibling WAF tool's `--partitions` semantics); omit it to cover
-    every partition the account can see. Either way, `/mgmt/tm/sys/partition`
+    every partition the account can see. Either way, `/mgmt/tm/auth/partition`
     is enumerated so the report can state exactly what was scanned and flag
     any partition that came back with zero SSL-related objects.
     """
