@@ -144,20 +144,72 @@ DEFAULT_CIPHER_BUNDLE: tuple = (
 # separate K-articles per major version — 14.x/15.x/16.x differ).
 DEFAULT_CIPHER_BUNDLE_VERSIONS: frozenset = frozenset({17, 21})
 
-# Known IANA-registered hybrid post-quantum key-exchange group names as
-# they appear in TLS supported_groups / F5 sslCiphers config on TMOS
-# releases that support them (TMOS 17.5+ with an OpenSSL 3.2+ PQC
-# provider). Names vary by vendor/version — extend this set as your fleet's
-# TMOS versions add more groups.
-PQC_HYBRID_GROUPS: frozenset = frozenset({
-    "x25519_mlkem768",
-    "x25519mlkem768",
+# ── PQC hybrid key exchange (F5 KB K000161408 | K000149577 | K000157923) ────────
+#
+# Confirmed: PQC key exchange on BIG-IP is configured *exclusively* through
+# a Cipher Rule's `dh-groups` field, referenced by a Cipher Group, in turn
+# referenced by a profile's `cipherGroup` — never via a traditional
+# OpenSSL-style cipher string. It also requires TLS 1.3 (PQC is not
+# compatible with any earlier protocol version). See pqc_auditor for how
+# `dh-groups` is resolved and combined with protocol-version enablement.
+#
+# Minimum BIG-IP version per group:
+#   X25519KYBER768   17.5.0+   being deprecated — transition to MLKEM768
+#   X25519MLKEM768   17.5.1+   recommended — NIST-approved (FIPS 203 / ML-KEM)
+# BIG-IP 16.x and earlier do not support PQC at all.
+PQC_HYBRID_GROUPS_RECOMMENDED: frozenset = frozenset({
+    "x25519mlkem768",       # confirmed exact TMOS name
+    "x25519_mlkem768",      # underscore variant, kept defensively
     "secp256r1_mlkem768",
     "secp256r1mlkem768",
     "secp384r1_mlkem1024",
-    "x25519_kyber768",  # pre-standardization draft name, some TMOS releases
+})
+PQC_HYBRID_GROUPS_DEPRECATED: frozenset = frozenset({
+    "x25519kyber768",       # confirmed exact TMOS name
+    "x25519_kyber768",      # pre-standardization draft name / underscore variant
     "p256_kyber768",
 })
+PQC_HYBRID_GROUPS: frozenset = PQC_HYBRID_GROUPS_RECOMMENDED | PQC_HYBRID_GROUPS_DEPRECATED
+
+# Classic (non-PQC) DH/ECDHE group names that can appear alongside a hybrid
+# group in a cipher rule's `dh-groups` list. Used to detect the DH-group
+# ordering bug below (K000161411 / Bug ID 2064505).
+#
+# "default" is included because a real TMOS dh-groups string can be
+# "X25519MLKEM768:DEFAULT" — the literal token DEFAULT stands in for the
+# classic group set here and must be recognized as classic-equivalent for
+# order-bug detection to work (confirmed via live /Common/PQC cipher rule).
+CLASSIC_DH_GROUP_NAMES: frozenset = frozenset({
+    "x25519", "secp256r1", "secp384r1", "secp521r1",
+    "p-256", "p-384", "p-521",
+    "p256", "p384", "p521",  # confirmed exact TMOS names (no hyphen)
+    "ffdhe2048", "ffdhe3072", "ffdhe4096",
+    "default",
+})
+
+# TMOS cipher-rule `cipher` field macro/category keywords (as opposed to
+# literal OpenSSL suite names like "ECDHE-RSA-AES256-GCM-SHA384"). Confirmed
+# via live stock cipher rules (f5-aes, f5-ecc, f5-cc-stip, f5-fips,
+# f5-secure, f5-hw_keys): a stock rule's `cipher` value is often built from
+# these category tokens joined with ':', not from individual suite names.
+# When present, per-suite forward-secrecy classification (which inspects
+# suite-name prefixes like "ECDHE-") cannot reliably apply, so callers
+# should treat the string as "unknown" rather than misreading a bare
+# category token (e.g. "ECDHE") as a non-PFS literal suite.
+CIPHER_CATEGORY_KEYWORDS: frozenset = frozenset({
+    "ecdhe", "ecdhe_ecdsa", "ecdhe_rsa", "rsa", "dhe", "dhe_rsa", "dhe_dss",
+    "aes", "aes-gcm", "aes-ccm", "3des", "rc4", "des", "md5", "sha",
+    "exp", "null", "adh", "cc_stip", "fips", "ecdsa", "dss", "suiteb",
+    "gcm", "cbc", "native", "compat",
+})
+
+# Per K000161411 (Bug ID 2064505): on BIG-IP versions prior to 21.x,
+# placing the hybrid KEM group *before* the classic DH group in a cipher
+# rule's dh-groups list (e.g. "X25519MLKEM768:X25519") causes TLS 1.2
+# handshake failures (illegal_parameter alert) for clients that negotiate
+# down to TLS 1.2. The classic group must come first
+# (e.g. "X25519:X25519MLKEM768"). Fixed in 21.x.
+PQC_DH_GROUP_ORDER_BUG_FIXED_MAJOR_VERSION: int = 21
 
 # ── Certificate signature algorithm classification ──────────────────────────────
 WEAK_SIGNATURE_ALGOS: frozenset = frozenset({
@@ -273,6 +325,22 @@ PQC_SCORING_CONFIG: dict = {
             ),
             "remediation": "Reissue and deploy a replacement certificate immediately.",
         },
+        "PQC_DH_GROUP_ORDER_BUG": {
+            "label": "PQC hybrid DH group ordered before the classic group (K000161411 / Bug ID 2064505)",
+            "description": (
+                "The cipher rule's dh-groups list places the hybrid KEM group "
+                "(e.g. X25519MLKEM768) before the classic group (e.g. X25519). "
+                "On BIG-IP versions prior to 21.x this causes TLS 1.2 handshake "
+                "failures (illegal_parameter alert) for any client that "
+                "negotiates down to TLS 1.2, and this profile still has "
+                "TLS 1.2 enabled."
+            ),
+            "remediation": (
+                "Reorder the cipher rule's dh-groups so the classic group comes "
+                "first, e.g. \"X25519:X25519MLKEM768\" — not "
+                "\"X25519MLKEM768:X25519\"."
+            ),
+        },
     },
 
     "categories": {
@@ -320,20 +388,55 @@ PQC_SCORING_CONFIG: dict = {
             "max_deduction": 8,
         },
         "no_pqc_hybrid_support": {
-            "label": "No PQC-hybrid key exchange group configured",
+            "label": "No PQC-hybrid key exchange configured",
             "description": (
-                "The profile does not advertise a hybrid post-quantum key "
-                "exchange group (e.g. X25519MLKEM768). This is expected for "
-                "most fleets today — treated as a low-weight, forward-looking "
+                "The profile's cipher group does not reference a cipher rule "
+                "with a hybrid post-quantum key exchange group (e.g. "
+                "X25519MLKEM768) in its dh-groups. This is expected for most "
+                "fleets today — treated as a low-weight, forward-looking "
                 "signal rather than a failure."
             ),
             "remediation": (
-                "Once your TMOS version and downstream clients support it, "
-                "add a PQC-hybrid group to the profile's supported groups / "
-                "cipher configuration."
+                "On BIG-IP 17.5.1+, configure a Cipher Rule with "
+                "dh-groups X25519:X25519MLKEM768, reference it from a Cipher "
+                "Group, and assign that Cipher Group to the profile (Cipher "
+                "String must be \"none\"). TLS 1.3 must also be enabled — PQC "
+                "is not compatible with earlier protocol versions."
             ),
             "flat": 6,
             "max_deduction": 6,
+        },
+        "pqc_hybrid_inactive_tls13_disabled": {
+            "label": "PQC hybrid key exchange configured but TLS 1.3 is disabled",
+            "description": (
+                "A PQC-hybrid group is present in the cipher rule's dh-groups, "
+                "but PQC is only compatible with TLS 1.3 — with TLS 1.3 "
+                "disabled on this profile, the hybrid key exchange can never "
+                "actually be negotiated. This is a broken/incomplete PQC "
+                "rollout, not simply \"not started yet\"."
+            ),
+            "remediation": (
+                "Enable TLS 1.3 on this profile (remove the \"No TLSv1.3\" "
+                "option) so the configured PQC-hybrid group is actually usable."
+            ),
+            "flat": 12,
+            "max_deduction": 12,
+        },
+        "pqc_hybrid_deprecated_group": {
+            "label": "PQC hybrid active but using the deprecated X25519KYBER768 group",
+            "description": (
+                "PQC hybrid key exchange is active, but only the pre-standard "
+                "X25519KYBER768 group is configured — F5 guidance recommends "
+                "transitioning to X25519MLKEM768 (NIST-approved, FIPS 203 / "
+                "ML-KEM, BIG-IP 17.5.1+)."
+            ),
+            "remediation": (
+                "Add X25519MLKEM768 to the cipher rule's dh-groups (classic "
+                "group first, e.g. \"X25519:X25519MLKEM768:X25519KYBER768\" "
+                "to support both during the transition)."
+            ),
+            "flat": 3,
+            "max_deduction": 3,
         },
         "cert_metadata_unknown": {
             "label": "Certificate key size or signature algorithm not reported by the API",

@@ -326,6 +326,121 @@ def test_cert_expiration_shows_expired_label_for_past_dates():
     assert "EXPIRED" in rows[0].cert_days_remaining
 
 
+# ── PQC hybrid status reporting ──────────────────────────────────────────────────
+#
+# Uses the real /mgmt/tm/ltm/cipher/rule + cipher/group shapes (PQC_CipherGroup
+# -> PQC_CipherRule, correctly-ordered dh-groups; PQC -> PQC rule, buggy order).
+
+_REAL_PQC_CIPHER_RULE = {
+    "name": "PQC", "partition": "Common", "fullPath": "/Common/PQC",
+    "cipher": "DEFAULT", "dhGroups": "X25519MLKEM768:DEFAULT", "signatureAlgorithms": "DEFAULT",
+}
+_REAL_PQC_CIPHERRULE_CORRECT = {
+    "name": "PQC_CipherRule", "partition": "Common", "fullPath": "/Common/PQC_CipherRule",
+    "cipher": "DEFAULT", "dhGroups": "X25519:X25519MLKEM768", "signatureAlgorithms": "DEFAULT",
+}
+_REAL_PQC_CIPHER_GROUP = {
+    "name": "PQC", "partition": "Common", "fullPath": "/Common/PQC",
+    "allow": [{"name": "PQC", "partition": "Common"}],
+}
+_REAL_PQC_CIPHERGROUP_CORRECT = {
+    "name": "PQC_CipherGroup", "partition": "Common", "fullPath": "/Common/PQC_CipherGroup",
+    "allow": [{"name": "PQC_CipherRule", "partition": "Common"}],
+}
+
+
+def test_pqc_status_active_when_hybrid_group_and_tls13_enabled():
+    vs = _vs("pqc-active-vs", "/Common/10.1.1.20:443", [
+        {"name": "pqc-clientssl", "fullPath": "/Common/pqc-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/pqc-clientssl": {
+                "name": "pqc-clientssl", "fullPath": "/Common/pqc-clientssl",
+                "cipherGroup": "/Common/PQC_CipherGroup", "ciphers": "none",
+                "tmOptions": "{ no-sslv3 no-tlsv1 no-tlsv1.1 }",
+            },
+        },
+        cipher_group_index={"/Common/PQC_CipherGroup": _REAL_PQC_CIPHERGROUP_CORRECT},
+        cipher_rule_index={
+            "/Common/PQC_CipherRule": _REAL_PQC_CIPHERRULE_CORRECT,
+            "/Common/PQC": _REAL_PQC_CIPHER_RULE,
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert rows[0].client_pqc_status == "Active (ML-KEM / FIPS 203)"
+
+
+def test_pqc_status_inactive_when_tls13_disabled():
+    vs = _vs("pqc-inactive-vs", "/Common/10.1.1.21:443", [
+        {"name": "pqc-inactive-clientssl", "fullPath": "/Common/pqc-inactive-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/pqc-inactive-clientssl": {
+                "name": "pqc-inactive-clientssl", "fullPath": "/Common/pqc-inactive-clientssl",
+                "cipherGroup": "/Common/PQC_CipherGroup", "ciphers": "none",
+                "tmOptions": "{ no-tlsv1.3 }",
+            },
+        },
+        cipher_group_index={"/Common/PQC_CipherGroup": _REAL_PQC_CIPHERGROUP_CORRECT},
+        cipher_rule_index={"/Common/PQC_CipherRule": _REAL_PQC_CIPHERRULE_CORRECT},
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert rows[0].client_pqc_status == "Configured but inactive (TLS 1.3 disabled)"
+
+
+def test_pqc_status_flags_dh_order_bug_from_real_buggy_rule():
+    vs = _vs("pqc-buggy-vs", "/Common/10.1.1.22:443", [
+        {"name": "pqc-buggy-clientssl", "fullPath": "/Common/pqc-buggy-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/pqc-buggy-clientssl": {
+                "name": "pqc-buggy-clientssl", "fullPath": "/Common/pqc-buggy-clientssl",
+                "cipherGroup": "/Common/PQC", "ciphers": "none",
+                "tmOptions": "{ }",  # TLS 1.2 still enabled
+            },
+        },
+        cipher_group_index={"/Common/PQC": _REAL_PQC_CIPHER_GROUP},
+        cipher_rule_index={"/Common/PQC": _REAL_PQC_CIPHER_RULE},
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert "DH-group order bug" in rows[0].client_pqc_status
+
+
+def test_pqc_status_not_configured_when_no_cipher_group():
+    vs = _vs("no-pqc-vs", "/Common/10.1.1.23:443", [
+        {"name": "classical-clientssl", "fullPath": "/Common/classical-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/classical-clientssl": {
+                "name": "classical-clientssl", "fullPath": "/Common/classical-clientssl",
+                "cipherGroup": "none", "ciphers": "DEFAULT",
+            },
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert rows[0].client_pqc_status == "Not configured (no cipher group)"
+
+
 def test_cert_expiration_unknown_when_no_expiration_field():
     vs = _vs("noexp-vs", "/Common/10.1.1.15:443", [
         {"name": "noexp-clientssl", "fullPath": "/Common/noexp-clientssl", "context": "clientside"},

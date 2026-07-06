@@ -22,7 +22,12 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import crypto_inventory as inv
-from .pqc_auditor import _enabled_protocol_versions, _parse_tmos_cert_expiration
+from .pqc_auditor import (
+    _classify_cipher_group,
+    _enabled_protocol_versions,
+    _parse_tmos_cert_expiration,
+    _tmos_version_tuple,
+)
 from .utils import get_logger, tmos_is_unset
 
 _log = get_logger("ssl_endpoint_inventory")
@@ -42,11 +47,13 @@ class SSLEndpointRow:
     client_tls_versions: str
     client_cipher_string: str
     client_cipher_group: str
+    client_pqc_status: str
 
     server_ssl_profiles: str
     server_tls_versions: str
     server_cipher_strings: str
     server_cipher_groups: str
+    server_pqc_status: str
 
     cert_ref: str
     cert_subject: str
@@ -132,6 +139,39 @@ def _cert_expiration_display(cert_obj: Optional[Dict]) -> tuple:
     return exp_dt.strftime("%Y-%m-%d"), days_display
 
 
+def _pqc_status_display(profile: Dict, cipher_group_index: Dict[str, Dict], cipher_rule_index: Dict[str, Dict]) -> str:
+    """
+    Summarizes PQC-hybrid key exchange readiness for one profile, per the
+    F5 PQC configuration guidance (K000161408 | K000149577 | K000157923):
+    PQC is configured exclusively via a Cipher Rule's dh-groups, resolved
+    through the profile's Cipher Group, and requires TLS 1.3 to actually
+    negotiate — a hybrid group configured with TLS 1.3 disabled is
+    non-functional.
+    """
+    cipher_group_path = profile.get("cipherGroup")
+    if tmos_is_unset(cipher_group_path):
+        return "Not configured (no cipher group)"
+    group = cipher_group_index.get(cipher_group_path)
+    if not group:
+        return "Unknown — cipher group not resolved"
+
+    tmos_version = _tmos_version_tuple(profile)
+    group_eval = _classify_cipher_group(group, cipher_rule_index, tmos_version)
+    if not group_eval.pqc_hybrid_detected:
+        return "No PQC-hybrid group in dh-groups"
+
+    protocols_enabled, _ = _enabled_protocol_versions(profile)
+    if "TLSv1.3" not in protocols_enabled:
+        return "Configured but inactive (TLS 1.3 disabled)"
+    if group_eval.pqc_hybrid_deprecated_only:
+        status = "Active — deprecated group (X25519KYBER768, migrate to ML-KEM)"
+    else:
+        status = "Active (ML-KEM / FIPS 203)"
+    if group_eval.dh_group_order_issue:
+        status += " — DH-group order bug present (K000161411)"
+    return status
+
+
 def _matched_profiles(refs: List[Dict], vs_partition: str, index: Dict[str, Dict]) -> List[Dict]:
     matched = []
     for ref in refs:
@@ -170,12 +210,16 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
         server_tls_versions = "; ".join(_tls_versions_display(p) for p in matched_server) or "—"
         server_cipher_strings = "; ".join(_cipher_string_display(p) for p in matched_server) or "—"
         server_cipher_groups = "; ".join(_cipher_group_display(p) for p in matched_server) or "—"
+        server_pqc_status = "; ".join(
+            _pqc_status_display(p, bundle.cipher_group_index, bundle.cipher_rule_index) for p in matched_server
+        ) or "—"
 
         if matched_client:
             for profile in matched_client:
                 client_tls_versions = _tls_versions_display(profile)
                 client_cipher_string = _cipher_string_display(profile)
                 client_cipher_group = _cipher_group_display(profile)
+                client_pqc_status = _pqc_status_display(profile, bundle.cipher_group_index, bundle.cipher_rule_index)
 
                 chain = profile.get("certKeyChain") or []
                 if not isinstance(chain, list) or not chain:
@@ -189,8 +233,8 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
                         profile.get("name", "unknown"), client_tls_versions,
-                        client_cipher_string, client_cipher_group,
-                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
+                        client_cipher_string, client_cipher_group, client_pqc_status,
+                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                         "—", "No certificate configured", "No certificate configured", "—", "—",
                     ))
                     continue
@@ -203,8 +247,8 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
                         profile.get("name", "unknown"), client_tls_versions,
-                        client_cipher_string, client_cipher_group,
-                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
+                        client_cipher_string, client_cipher_group, client_pqc_status,
+                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                         entry.get("name", "default"), subject, san, expiration, days_remaining,
                     ))
         else:
@@ -212,8 +256,8 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
             # (e.g. an internal re-encryption-only path). Uncommon but valid.
             rows.append(SSLEndpointRow(
                 vs_name, vs_partition, vs_full, virtual_ip, port,
-                "—", "—", "—", "—",
-                server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
+                "—", "—", "—", "—", "—",
+                server_names, server_tls_versions, server_cipher_strings, server_cipher_groups, server_pqc_status,
                 "—", "—", "—", "—", "—",
             ))
 

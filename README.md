@@ -115,10 +115,28 @@ For every `client-ssl` and `server-ssl` profile on the device:
    version — see below) instead of being reported as unresolvable; that
    bundle mixes forward-secret and non-forward-secret suites, so most
    unmodified `DEFAULT` profiles will correctly evaluate as "mixed".
-3. **PQC-hybrid key exchange** — checks whether a hybrid post-quantum key
-   exchange group (e.g. `X25519MLKEM768`) is configured. Low weight today
-   since most fleets won't have this yet — tracked as a forward-looking
-   signal, not a failure.
+3. **PQC-hybrid key exchange** — per F5's PQC configuration guidance
+   (K000161408 | K000149577 | K000157923), PQC is never configured via a
+   traditional cipher string — it's configured exclusively through a
+   **Cipher Rule's `dh-groups`** (e.g. `X25519:X25519MLKEM768`), referenced
+   by a **Cipher Group**, in turn assigned to a profile's `cipherGroup`.
+   This tool resolves that whole chain (profile → cipher group → cipher
+   rule) rather than looking for hybrid group names in the cipher string.
+   A hybrid group being *configured* isn't enough to call a profile
+   "PQC enabled": PQC requires **TLS 1.3** (incompatible with any earlier
+   protocol version), so a profile is only `pqc_hybrid_active` when a
+   hybrid group is present **and** TLS 1.3 is enabled — a profile with the
+   right cipher group but TLS 1.3 disabled is flagged as configured-but-
+   inactive, not counted as ready. `X25519MLKEM768` (NIST FIPS 203 / ML-KEM,
+   17.5.1+) is the recommended group; `X25519KYBER768` (pre-standard,
+   17.5.0+) is flagged as deprecated. This tool also checks for the known
+   **DH-group ordering bug** (K000161411 / Bug ID 2064505): placing the
+   hybrid group *before* the classic group in `dh-groups` (e.g.
+   `X25519MLKEM768:X25519`, or `X25519MLKEM768:DEFAULT`) breaks TLS 1.2
+   handshakes on TMOS versions prior to 21.x when TLS 1.2 is still enabled
+   — flagged as a hard trigger in that case. Reaching the top
+   (`PQC_READY`) tier requires `pqc_hybrid_active`; classical hygiene alone
+   cannot reach it.
 4. **Certificate key size** — flags RSA keys under 2048 bits (hard trigger)
    and under the 3072-bit CNSA 2.0 transition baseline (lower-weight
    signal). Sourced from the dedicated `sys/crypto/key` object (more
@@ -214,10 +232,34 @@ real bugs before this was tested against actual devices:
   suite list — and to re-verify with `tmm --clientciphers DEFAULT` if the
   device is on a hotfix level where that list has changed.
 
+- **`/mgmt/tm/ltm/cipher/rule` uses `cipher`, `dhGroups`, and
+  `signatureAlgorithms`** — all three confirmed via a live capture (e.g.
+  `/Common/PQC` returning `"dhGroups": "X25519MLKEM768:DEFAULT"`). Two
+  real-data nuances this caught:
+  - **A cipher group's `allow` list entries carry a bare `name` + their own
+    `partition` field, never a `fullPath`.** Resolving them against the
+    fullPath-keyed cipher-rule index requires building the fullPath from
+    those two fields first (`_classify_cipher_group` in
+    `src/pqc_auditor.py`) — a naive lookup on the bare name would silently
+    never match and PQC detection would never fire.
+  - **`dh-groups` can legitimately use the literal token `DEFAULT`** to
+    stand in for the classic group side (confirmed on the real `/Common/PQC`
+    rule) — `CLASSIC_DH_GROUP_NAMES` recognizes `"default"` (and the
+    no-hyphen real names `p256`/`p384`/`p521`) as classic-equivalent for
+    DH-order-bug detection.
+- **Stock TMOS cipher rules use category/macro keywords in `cipher`, not
+  literal suite names** — confirmed via live `f5-aes` (`"AES-GCM:AES"`),
+  `f5-ecc` (`"ECDHE:ECDHE_ECDSA"`), `f5-cc-stip` (`"CC_STIP"`), and
+  `f5-fips` (`"fips"`) rules. These are category tokens, not per-suite
+  names, so per-suite forward-secrecy prefix matching can't reliably apply
+  to them — `_classify_cipher_string` recognizes these keywords and
+  reports `"unknown"` rather than misreading a bare `"ECDHE"` token as a
+  non-forward-secret literal suite.
+
 These are locked in as regression tests in `tests/test_pqc_auditor.py`,
 `tests/test_crypto_inventory.py`, and `tests/test_ssl_endpoint_inventory.py`
-using trimmed real payload fixtures (including the exact cert/key/partition
-JSON captured from a live device).
+using trimmed real payload fixtures (including the exact cert/key/partition/
+cipher-rule/cipher-group JSON captured from a live device).
 
 ## Known limitations (read before relying on this for compliance sign-off)
 
@@ -328,3 +370,9 @@ directly (default `output_dir` is `../f5_pqc_audit_output`).
 - NIST SP 1800-38, *Migration to Post-Quantum Cryptography*
 - NIST FIPS 203 (ML-KEM), FIPS 204 (ML-DSA), FIPS 205 (SLH-DSA)
 - NSA CNSA 2.0 algorithm/timeline guidance
+- F5 KB K000161408, K000149577, K000157923 — Enabling Post-Quantum
+  Cryptography (PQC) on BIG-IP (Cipher Rule → Cipher Group → profile
+  workflow, minimum TMOS versions, TLS 1.3 requirement)
+- F5 KB K000161411 / Bug ID 2064505 — dh-groups ordering bug (hybrid group
+  before classic group breaks TLS 1.2 handshakes on TMOS < 21.x)
+- F5 KB K000134647 — SSL ciphers used in the default SSL profiles (17.x)

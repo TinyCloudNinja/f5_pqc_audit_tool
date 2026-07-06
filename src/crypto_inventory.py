@@ -121,7 +121,15 @@ def discover_server_ssl_profiles(client: BigIPClient, partitions: Optional[Itera
 
 
 def discover_cipher_rules(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
-    """Modern (TMOS 13+) cipher rule objects, referenced by cipher groups."""
+    """
+    Modern (TMOS 13+) cipher rule objects, referenced by cipher groups'
+    `allow` lists. Per F5's PQC configuration guidance (K000161408 |
+    K000149577 | K000157923), a cipher rule's `dh-groups` field (REST
+    field name not yet confirmed against a live device — see
+    pqc_auditor._rule_dh_groups) is the *only* place PQC hybrid key
+    exchange (e.g. X25519MLKEM768) can be configured; it cannot be set via
+    a traditional cipher string on the profile.
+    """
     rules = _filter_by_partition(client.get_all(CIPHER_RULE_PATH), partitions)
     _log.info("Discovered %d cipher rule(s).", len(rules))
     return rules
@@ -256,6 +264,10 @@ def index_cipher_groups_by_path(groups: List[Dict]) -> Dict[str, Dict]:
     return {g.get("fullPath", g.get("name", "")): g for g in groups}
 
 
+def index_cipher_rules_by_path(rules: List[Dict]) -> Dict[str, Dict]:
+    return {r.get("fullPath", r.get("name", "")): r for r in rules}
+
+
 def index_profiles_by_path(profiles: List[Dict]) -> Dict[str, Dict]:
     """fullPath -> profile dict, for matching a VS's profilesReference entries."""
     return {p.get("fullPath", p.get("name", "")): p for p in profiles}
@@ -321,12 +333,14 @@ class CryptoDiscoveryBundle:
     certs: List[Dict] = field(default_factory=list)
     keys: List[Dict] = field(default_factory=list)
     cipher_groups: List[Dict] = field(default_factory=list)
+    cipher_rules: List[Dict] = field(default_factory=list)
     virtual_servers: List[Dict] = field(default_factory=list)
     virtual_servers_evaluated: bool = True
 
     cert_index: Dict[str, Dict] = field(default_factory=dict)
     key_index: Dict[str, Dict] = field(default_factory=dict)
     cipher_group_index: Dict[str, Dict] = field(default_factory=dict)
+    cipher_rule_index: Dict[str, Dict] = field(default_factory=dict)
     client_ssl_index: Dict[str, Dict] = field(default_factory=dict)
     server_ssl_index: Dict[str, Dict] = field(default_factory=dict)
 
@@ -358,6 +372,7 @@ def discover_all(
     certs = discover_crypto_certs(client, partition_filter)
     keys = discover_crypto_keys(client, partition_filter)
     cipher_groups = discover_cipher_groups(client, partition_filter)
+    cipher_rules = discover_cipher_rules(client, partition_filter)
     vs_list = discover_virtual_servers(client, partition_filter) if evaluate_virtual_servers else []
 
     observed = {
@@ -381,11 +396,13 @@ def discover_all(
         certs=certs,
         keys=keys,
         cipher_groups=cipher_groups,
+        cipher_rules=cipher_rules,
         virtual_servers=vs_list,
         virtual_servers_evaluated=evaluate_virtual_servers,
         cert_index=index_certs_by_path(certs),
         key_index=index_keys_by_path(keys),
         cipher_group_index=index_cipher_groups_by_path(cipher_groups),
+        cipher_rule_index=index_cipher_rules_by_path(cipher_rules),
         client_ssl_index=index_profiles_by_path(client_profiles),
         server_ssl_index=index_profiles_by_path(server_profiles),
         partitions_available=available,

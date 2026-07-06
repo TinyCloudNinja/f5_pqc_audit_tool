@@ -52,8 +52,8 @@ def _tier_css_class(tier_name: str) -> str:
 
 _ENDPOINT_HEADERS = [
     "Virtual Server", "Partition", "Virtual IP", "Port",
-    "Client SSL Profile", "Client TLS Versions", "Client Cipher String", "Client Cipher Group",
-    "Server SSL Profile(s)", "Server TLS Versions", "Server Cipher String(s)", "Server Cipher Group(s)",
+    "Client SSL Profile", "Client TLS Versions", "Client Cipher String", "Client Cipher Group", "Client PQC Status",
+    "Server SSL Profile(s)", "Server TLS Versions", "Server Cipher String(s)", "Server Cipher Group(s)", "Server PQC Status",
     "Cert Ref", "Certificate Subject", "Certificate SAN", "Cert Expiration", "Days Remaining",
 ]
 
@@ -72,8 +72,8 @@ def _build_endpoint_table(rows: List[SSLEndpointRow]) -> str:
     for r in rows:
         cells = [
             r.vs_name, r.vs_partition, r.virtual_ip, r.service_port,
-            r.client_ssl_profile, r.client_tls_versions, r.client_cipher_string, r.client_cipher_group,
-            r.server_ssl_profiles, r.server_tls_versions, r.server_cipher_strings, r.server_cipher_groups,
+            r.client_ssl_profile, r.client_tls_versions, r.client_cipher_string, r.client_cipher_group, r.client_pqc_status,
+            r.server_ssl_profiles, r.server_tls_versions, r.server_cipher_strings, r.server_cipher_groups, r.server_pqc_status,
             r.cert_ref, r.cert_subject, r.cert_san, r.cert_expiration, r.cert_days_remaining,
         ]
         tds = "".join(f"<td>{_esc(c)}</td>" for c in cells)
@@ -240,6 +240,17 @@ def _profile_detail_html(result: PQCResult, section_id: str) -> str:
             f"device if it's running a hotfix level where that list may have changed.</div>"
         )
 
+    if not result.pqc_hybrid_detected:
+        pqc_status = "No PQC-hybrid group in dh-groups"
+    elif not result.pqc_hybrid_active:
+        pqc_status = f"Configured but inactive — TLS 1.3 disabled (dh-groups: {', '.join(result.pqc_dh_groups)})"
+    elif result.pqc_hybrid_deprecated_only:
+        pqc_status = f"Active — deprecated group only, migrate to ML-KEM (dh-groups: {', '.join(result.pqc_dh_groups)})"
+    else:
+        pqc_status = f"Active (ML-KEM / FIPS 203) — dh-groups: {', '.join(result.pqc_dh_groups)}"
+    if result.pqc_dh_group_order_issue:
+        pqc_status += " — DH-group order bug present (K000161411 / Bug 2064505)"
+
     vs_line = ""
     if result.attached_virtual_servers is not None:
         vs_line = (
@@ -255,7 +266,7 @@ def _profile_detail_html(result: PQCResult, section_id: str) -> str:
         f"<tr><td>Posture Score</td><td>{result.score:.1f} / 100</td></tr>"
         f"<tr><td>Tier</td><td><span class='pill {tier_cls}'>{_esc(result.tier_label)}</span></td></tr>"
         f"<tr><td>Cipher source</td><td><code>{_esc(result.cipher_source)}</code></td></tr>"
-        f"<tr><td>PQC-hybrid key exchange</td><td>{'Yes' if result.pqc_hybrid_detected else 'No'}</td></tr>"
+        f"<tr><td>PQC-hybrid key exchange</td><td>{_esc(pqc_status)}</td></tr>"
         "</tbody></table></div>"
         f"{triggers_html}"
         f"<div class='sec-h3'>Protocol / cipher summary</div>"

@@ -363,6 +363,158 @@ def test_real_client_ssl_profile_cert_lookup_with_crt_suffix_variance():
     assert cert_obj["keySize"] == 2048
 
 
+# ── Regression: real /mgmt/tm/ltm/cipher/rule + cipher/group API captures ──────
+#
+# Trimmed from live GETs against /mgmt/tm/ltm/cipher/rule and
+# /mgmt/tm/ltm/cipher/group on a 17.5.1.5 device. These caught three bugs:
+# (1) a cipher group's `allow` list entries carry a bare `name` + their own
+# `partition`, never a `fullPath` — the rule index (keyed by fullPath) has
+# to be resolved by building the fullPath from those two fields, exactly
+# like crypto_inventory.vs_profile_full_path() does for SSL-profile refs;
+# (2) a rule's dh-groups can legitimately spell the classic group side as
+# the literal token "DEFAULT" (e.g. "X25519MLKEM768:DEFAULT") rather than
+# a named curve, which must still count as "classic" for DH-order-bug
+# detection; (3) stock cipher rules use TMOS category/macro keywords
+# ("ECDHE", "AES-GCM", "CC_STIP", "fips") in `cipher`, not literal suite
+# names, and must classify as "unknown" rather than misreading a bare
+# "ECDHE" token as a non-PFS suite.
+
+_REAL_PQC_RULE_BUGGY_ORDER = {
+    "name": "PQC", "partition": "Common", "fullPath": "/Common/PQC",
+    "cipher": "DEFAULT", "dhGroups": "X25519MLKEM768:DEFAULT", "signatureAlgorithms": "DEFAULT",
+}
+_REAL_PQC_RULE_CORRECT_ORDER = {
+    "name": "PQC_CipherRule", "partition": "Common", "fullPath": "/Common/PQC_CipherRule",
+    "cipher": "DEFAULT", "dhGroups": "X25519:X25519MLKEM768", "signatureAlgorithms": "DEFAULT",
+}
+_REAL_STOCK_RULES = {
+    "/Common/f5-aes": {
+        "name": "f5-aes", "partition": "Common", "fullPath": "/Common/f5-aes",
+        "cipher": "AES-GCM:AES", "dhGroups": "DEFAULT", "signatureAlgorithms": "DEFAULT",
+    },
+    "/Common/f5-cc-stip": {
+        "name": "f5-cc-stip", "partition": "Common", "fullPath": "/Common/f5-cc-stip",
+        "cipher": "CC_STIP", "dhGroups": "P256:P384:FFDHE2048:FFDHE3072:FFDHE4096",
+        "signatureAlgorithms": "DEFAULT",
+    },
+    "/Common/f5-ecc": {
+        "name": "f5-ecc", "partition": "Common", "fullPath": "/Common/f5-ecc",
+        "cipher": "ECDHE:ECDHE_ECDSA", "dhGroups": "DEFAULT", "signatureAlgorithms": "DEFAULT",
+    },
+    "/Common/f5-fips": {
+        "name": "f5-fips", "partition": "Common", "fullPath": "/Common/f5-fips",
+        "cipher": "fips", "dhGroups": "P256:P384:FFDHE2048:FFDHE3072:FFDHE4096",
+        "signatureAlgorithms": "DEFAULT",
+    },
+}
+
+_REAL_CIPHER_RULE_INDEX = {
+    "/Common/PQC": _REAL_PQC_RULE_BUGGY_ORDER,
+    "/Common/PQC_CipherRule": _REAL_PQC_RULE_CORRECT_ORDER,
+    **_REAL_STOCK_RULES,
+}
+
+# Real /mgmt/tm/ltm/cipher/group `allow` list shape: bare `name` + own
+# `partition`, no `fullPath` on the entry itself.
+_REAL_PQC_CIPHER_GROUP = {
+    "name": "PQC", "partition": "Common", "fullPath": "/Common/PQC",
+    "allow": [{"name": "PQC", "partition": "Common"}],
+}
+_REAL_PQC_CIPHERGROUP_CIPHER_GROUP = {
+    "name": "PQC_CipherGroup", "partition": "Common", "fullPath": "/Common/PQC_CipherGroup",
+    "allow": [{"name": "PQC_CipherRule", "partition": "Common"}],
+}
+_REAL_F5_ECC_CIPHER_GROUP = {
+    "name": "f5-ecc", "partition": "Common", "fullPath": "/Common/f5-ecc",
+    "allow": [{"name": "f5-ecc", "partition": "Common"}],
+}
+
+
+def test_classify_cipher_group_resolves_bare_name_plus_partition_allow_entry():
+    # This is the core resolution bug: allow-list entries have no fullPath,
+    # only name+partition, so a naive index lookup on bare `name` would
+    # never match a fullPath-keyed rule_index.
+    from src.pqc_auditor import _classify_cipher_group
+
+    result = _classify_cipher_group(_REAL_PQC_CIPHERGROUP_CIPHER_GROUP, _REAL_CIPHER_RULE_INDEX, (17, 5, 1))
+    assert result.dh_groups == ["X25519", "X25519MLKEM768"]
+    assert result.pqc_hybrid_detected is True
+
+
+def test_dh_group_order_bug_detected_on_real_buggy_pqc_rule():
+    from src.pqc_auditor import _classify_cipher_group
+
+    result = _classify_cipher_group(_REAL_PQC_CIPHER_GROUP, _REAL_CIPHER_RULE_INDEX, (17, 5, 1))
+    assert result.dh_groups == ["X25519MLKEM768", "DEFAULT"]
+    assert result.pqc_hybrid_detected is True
+    assert result.dh_group_order_issue is True
+
+
+def test_dh_group_order_bug_not_flagged_on_real_correct_order_rule():
+    from src.pqc_auditor import _classify_cipher_group
+
+    result = _classify_cipher_group(_REAL_PQC_CIPHERGROUP_CIPHER_GROUP, _REAL_CIPHER_RULE_INDEX, (17, 5, 1))
+    assert result.dh_group_order_issue is False
+
+
+def test_dh_group_order_bug_suppressed_on_tmos_21():
+    from src.pqc_auditor import _classify_cipher_group
+
+    result = _classify_cipher_group(_REAL_PQC_CIPHER_GROUP, _REAL_CIPHER_RULE_INDEX, (21, 0, 0))
+    assert result.dh_group_order_issue is False
+
+
+def test_stock_category_keyword_rules_classify_as_unknown_not_non_pfs():
+    # f5-ecc's cipher is "ECDHE:ECDHE_ECDSA" — category keywords, not suite
+    # names. Before the fix this was misread as two non-PFS literal suites.
+    from src.pqc_auditor import _classify_cipher_group
+
+    result = _classify_cipher_group(_REAL_F5_ECC_CIPHER_GROUP, _REAL_CIPHER_RULE_INDEX, (17, 5, 1))
+    assert result.evaluation == "unknown"
+    assert result.non_pfs == []
+
+
+def test_cipher_string_category_keywords_cc_stip_and_fips_are_unknown():
+    assert _classify_cipher_string("CC_STIP")[0] == "unknown"
+    assert _classify_cipher_string("fips")[0] == "unknown"
+    assert _classify_cipher_string("AES-GCM:AES")[0] == "unknown"
+
+
+def test_end_to_end_client_profile_with_real_pqc_cipher_group_and_rule_index():
+    # Full score_ssl_profile path: cipherGroup -> cipher_group_index ->
+    # cipher_rule_index, using the real PQC_CipherGroup/PQC_CipherRule pair
+    # (correct dh-groups ordering) with TLS 1.3 enabled.
+    profile = {
+        "name": "pqc-client", "partition": "Common", "fullPath": "/Common/pqc-client",
+        "cipherGroup": "/Common/PQC_CipherGroup", "ciphers": "none",
+        "tmOptions": "{ no-sslv3 no-tlsv1 no-tlsv1.1 }",
+    }
+    cipher_group_index = {"/Common/PQC_CipherGroup": _REAL_PQC_CIPHERGROUP_CIPHER_GROUP}
+    result = score_ssl_profile(
+        profile, "client", {}, cipher_group_index,
+        cipher_rule_index=_REAL_CIPHER_RULE_INDEX,
+    )
+    assert result.pqc_hybrid_detected is True
+    assert result.pqc_hybrid_active is True
+    assert result.pqc_dh_group_order_issue is False
+
+
+def test_end_to_end_client_profile_with_real_buggy_pqc_group_flags_order_bug():
+    profile = {
+        "name": "pqc-client-buggy", "partition": "Common", "fullPath": "/Common/pqc-client-buggy",
+        "cipherGroup": "/Common/PQC", "ciphers": "none",
+        "tmOptions": "{ }",  # TLS 1.2 still enabled -> order bug is live
+    }
+    cipher_group_index = {"/Common/PQC": _REAL_PQC_CIPHER_GROUP}
+    result = score_ssl_profile(
+        profile, "client", {}, cipher_group_index,
+        cipher_rule_index=_REAL_CIPHER_RULE_INDEX,
+    )
+    assert result.pqc_dh_group_order_issue is True
+    assert result.has_hard_triggers is True
+    assert any("K000161411" in label for label in result.circuit_breakers_triggered)
+
+
 # ── Regression: real sys/crypto/cert + sys/crypto/key API captures ──────────────
 #
 # These are separate endpoints entirely from what earlier tests assumed

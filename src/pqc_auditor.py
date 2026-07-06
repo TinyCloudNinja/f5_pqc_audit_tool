@@ -15,7 +15,9 @@ from typing import Dict, List, Optional
 
 from .pqc_scoring_config import (
     ALL_PROTOCOL_TOKENS,
+    CIPHER_CATEGORY_KEYWORDS,
     CLASSICAL_SIGNATURE_ALGOS,
+    CLASSIC_DH_GROUP_NAMES,
     DEFAULT_CIPHER_BUNDLE,
     DEFAULT_CIPHER_BUNDLE_VERSIONS,
     EXPIRING_SOON_DAYS,
@@ -25,7 +27,9 @@ from .pqc_scoring_config import (
     MIN_EC_KEY_BITS,
     MIN_RSA_KEY_BITS,
     OPTIONS_DISABLE_TOKENS,
+    PQC_DH_GROUP_ORDER_BUG_FIXED_MAJOR_VERSION,
     PQC_HYBRID_GROUPS,
+    PQC_HYBRID_GROUPS_RECOMMENDED,
     PQC_SCORING_CONFIG,
     PQC_SIGNATURE_ALGOS,
     RECOMMENDED_RSA_KEY_BITS,
@@ -79,7 +83,16 @@ class PQCResult:
     cipher_source: str = "unknown"     # "cipherGroup" | "ciphers_string" | "unknown" — which one is active
     cipher_evaluation: str = "unknown"  # "pfs_only" | "mixed" | "non_pfs_only" | "unknown"
     non_pfs_ciphers: List[str] = field(default_factory=list)
-    pqc_hybrid_detected: bool = False
+
+    # PQC hybrid key exchange (K000161408 | K000149577 | K000157923): only
+    # configurable via a Cipher Rule's dh-groups, referenced through a
+    # Cipher Group — never via a traditional cipher string.
+    pqc_hybrid_detected: bool = False    # a hybrid group is present in dh-groups
+    pqc_hybrid_active: bool = False      # detected AND TLS 1.3 enabled AND no DH-order bug — genuinely "PQC enabled"
+    pqc_hybrid_recommended: bool = False  # X25519MLKEM768 (or similar ML-KEM group) present
+    pqc_hybrid_deprecated_only: bool = False  # only X25519KYBER768-style group(s), no ML-KEM
+    pqc_dh_groups: List[str] = field(default_factory=list)  # raw dh-groups tokens from the resolved cipher rule(s)
+    pqc_dh_group_order_issue: bool = False  # K000161411 / Bug ID 2064505 (hybrid ordered before classic group)
 
     # Parsed from the profile's own selfLink (?ver=X.Y.Z, present on every
     # object type seen on a live 17.5.1.5 device) — None if unparseable.
@@ -205,20 +218,33 @@ def _enabled_protocol_versions(profile: Dict) -> tuple:
 
 # ── Cipher detection ──────────────────────────────────────────────────────────────
 
-_SELFLINK_VERSION_RE = re.compile(r'[?&]ver=(\d+)\.')
+_SELFLINK_VERSION_RE = re.compile(r'[?&]ver=(\d+)\.(\d+)\.(\d+)')
+_SELFLINK_MAJOR_VERSION_RE = re.compile(r'[?&]ver=(\d+)\.')
 
 
-def _tmos_major_version(profile: Dict) -> Optional[int]:
+def _tmos_version_tuple(profile: Dict) -> Optional[tuple]:
     """
     TMOS embeds the running version in every object's `selfLink` as a
     `?ver=X.Y.Z.B` query parameter — confirmed present on client-ssl/
     server-ssl profiles (and certs, keys, partitions) on a live 17.5.1.5
-    device. Used to gate version-specific behavior (e.g. resolving
-    `ciphers: "DEFAULT"` to its known concrete suite list) without an
-    extra API call. Returns None if selfLink is absent/unparseable.
+    device. Returns (major, minor, point) as ints, or None if selfLink is
+    absent/unparseable.
     """
     self_link = str(profile.get("selfLink") or "")
     match = _SELFLINK_VERSION_RE.search(self_link)
+    return tuple(int(g) for g in match.groups()) if match else None
+
+
+def _tmos_major_version(profile: Dict) -> Optional[int]:
+    """
+    Major-version-only convenience wrapper around _tmos_version_tuple, used
+    to gate version-specific behavior (e.g. resolving `ciphers: "DEFAULT"`
+    to its known concrete suite list) without an extra API call.
+    """
+    version = _tmos_version_tuple(profile)
+    if version is not None:
+        return version[0]
+    match = _SELFLINK_MAJOR_VERSION_RE.search(str(profile.get("selfLink") or ""))
     return int(match.group(1)) if match else None
 
 
@@ -255,6 +281,14 @@ def _classify_cipher_string(cipher_str: str, tmos_major_version: Optional[int] =
         # plain suite names is not reliably parseable without TMOS's resolver.
         if any(any(ch in s for ch in "!+@") for s in suites):
             return "unknown", [], False
+        # TMOS category/macro keywords (e.g. "ECDHE", "AES-GCM", "CC_STIP",
+        # "fips" — confirmed via live stock cipher rules f5-ecc/f5-aes/
+        # f5-cc-stip/f5-fips) are not literal suite names, so per-suite
+        # forward-secrecy prefix matching cannot apply to them. Treat a
+        # cipher string composed entirely of such tokens as unresolvable
+        # rather than misreading e.g. bare "ECDHE" as a non-PFS suite.
+        if suites and all(s.lower() in CIPHER_CATEGORY_KEYWORDS for s in suites):
+            return "unknown", [], False
 
     # PQC-hybrid key-exchange group tokens (e.g. "x25519_mlkem768") are not
     # cipher suite names — they're ephemeral KEM-based key exchange and are
@@ -273,32 +307,133 @@ def _classify_cipher_string(cipher_str: str, tmos_major_version: Optional[int] =
     return evaluation, non_pfs, pqc_hybrid
 
 
-def _classify_cipher_group(group: Dict, group_index: Dict[str, Dict]) -> tuple:
-    """
-    Best-effort cipher group classification.
+@dataclass
+class CipherGroupEvaluation:
+    evaluation: str = "unknown"          # pfs_only | mixed | non_pfs_only | unknown
+    non_pfs: List[str] = field(default_factory=list)
+    pqc_hybrid_detected: bool = False
+    pqc_hybrid_recommended: bool = False
+    pqc_hybrid_deprecated_only: bool = False
+    dh_groups: List[str] = field(default_factory=list)
+    dh_group_order_issue: bool = False
 
-    TMOS cipher groups compose via allow/exclude/require references to
-    cipher rules and other groups (arbitrarily nested). Fully resolving
-    that graph requires walking cipher/rule objects recursively; this
-    scaffold inspects only the group's direct `ordering`/`allow` rule
-    names for an obvious non-PFS rule (by name convention) and otherwise
-    reports "unknown" rather than guessing. Extend this if your fleet
-    relies on deeply nested custom cipher groups.
+
+def _rule_dh_groups(rule: Dict) -> List[str]:
     """
+    `dhGroups` confirmed as the REST field name via a live
+    GET /mgmt/tm/ltm/cipher/rule capture (e.g. `/Common/PQC` returning
+    `"dhGroups": "X25519MLKEM768:DEFAULT"`). Defensive fallbacks are kept
+    in case a differently-cased device response is ever seen.
+    """
+    raw = rule.get("dhGroups") or rule.get("dhGroup") or rule.get("dh_groups") or rule.get("dh-groups")
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(g).strip() for g in raw if str(g).strip()]
+    return [g.strip() for g in str(raw).split(":") if g.strip()]
+
+
+def _dh_group_order_issue(lowered_dh_groups: List[str], tmos_version: Optional[tuple]) -> bool:
+    """
+    K000161411 / Bug ID 2064505: on TMOS versions prior to 21.x, a hybrid
+    KEM group ordered *before* a classic DH/ECDHE group in the same
+    dh-groups list causes TLS 1.2 handshake failures. Fixed in 21.x — an
+    unknown version is treated conservatively (still checked), but a
+    confirmed >=21.x version suppresses the finding.
+    """
+    hybrid_indices = [i for i, g in enumerate(lowered_dh_groups) if g in PQC_HYBRID_GROUPS]
+    classic_indices = [i for i, g in enumerate(lowered_dh_groups) if g in CLASSIC_DH_GROUP_NAMES]
+    if not hybrid_indices or not classic_indices:
+        return False
+    order_bug = min(hybrid_indices) < min(classic_indices)
+    if tmos_version is not None and tmos_version[0] >= PQC_DH_GROUP_ORDER_BUG_FIXED_MAJOR_VERSION:
+        return False
+    return order_bug
+
+
+def _worst_cipher_evaluation(evaluations: List[str]) -> str:
+    non_unknown = [e for e in evaluations if e != "unknown"]
+    if not non_unknown:
+        return "unknown"
+    if all(e == "pfs_only" for e in non_unknown):
+        return "pfs_only"
+    if all(e == "non_pfs_only" for e in non_unknown):
+        return "non_pfs_only"
+    return "mixed"
+
+
+def _classify_cipher_group(
+    group: Dict,
+    rule_index: Dict[str, Dict],
+    tmos_version: Optional[tuple],
+) -> CipherGroupEvaluation:
+    """
+    Resolves a cipher group's `allow` list against the cipher-rule index
+    and evaluates both cipher forward-secrecy (via each rule's own
+    `cipher` field, reusing _classify_cipher_string) and PQC-hybrid key
+    exchange (via each rule's `dh-groups` — never the cipher string; see
+    K000161408 | K000149577 | K000157923).
+    """
+    result = CipherGroupEvaluation()
     allow = group.get("allow", [])
     # TMOS has been observed to return `allow` as either a plain list of
     # {"name": ...} refs or an expanded {"items": [...]} subcollection —
     # handle both rather than assuming one.
     if isinstance(allow, dict):
         allow = allow.get("items", [])
-    rule_names = [r.get("name", "") for r in allow if isinstance(r, dict)]
-    if not rule_names:
-        return "unknown", [], False
-    suspect_non_pfs = [n for n in rule_names if "rsa" in n.lower() and "ecdhe" not in n.lower() and "dhe" not in n.lower()]
-    pqc_hybrid = any(n.lower() in PQC_HYBRID_GROUPS for n in rule_names)
-    if suspect_non_pfs:
-        return "mixed", suspect_non_pfs, pqc_hybrid
-    return "unknown", [], pqc_hybrid
+    # Confirmed via live GET /mgmt/tm/ltm/cipher/group capture: each `allow`
+    # entry carries a bare `name` plus its own `partition` field, NOT a
+    # fullPath — but rule_index is keyed by fullPath (e.g. "/Common/PQC_CipherRule"),
+    # so the fullPath must be built here the same way
+    # crypto_inventory.vs_profile_full_path() does for SSL-profile refs.
+    group_partition = group.get("partition", "Common")
+    rule_refs = []
+    rule_names = []
+    for r in allow:
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        rule_names.append(r["name"])
+        full_path = r.get("fullPath") or f"/{r.get('partition', group_partition)}/{r['name']}"
+        rule_refs.append(full_path)
+    if not rule_refs:
+        return result
+
+    resolved_rules = [rule_index[ref] for ref in rule_refs if ref in rule_index]
+    if not resolved_rules:
+        # Cipher rules weren't discoverable/resolvable (e.g. insufficient
+        # account permissions) — fall back to a name heuristic rather than
+        # reporting "unknown" outright.
+        suspect_non_pfs = [
+            n for n in rule_names
+            if "rsa" in n.lower() and "ecdhe" not in n.lower() and "dhe" not in n.lower()
+        ]
+        if suspect_non_pfs:
+            result.evaluation = "mixed"
+            result.non_pfs = suspect_non_pfs
+        return result
+
+    evaluations: List[str] = []
+    all_non_pfs: List[str] = []
+    all_dh_groups: List[str] = []
+    for rule in resolved_rules:
+        evaluation, non_pfs, _legacy_flag = _classify_cipher_string(
+            rule.get("cipher", ""), tmos_version[0] if tmos_version else None
+        )
+        evaluations.append(evaluation)
+        all_non_pfs.extend(non_pfs)
+        all_dh_groups.extend(_rule_dh_groups(rule))
+
+    result.evaluation = _worst_cipher_evaluation(evaluations)
+    result.non_pfs = all_non_pfs
+    result.dh_groups = all_dh_groups
+
+    lowered_dh = [g.lower() for g in all_dh_groups]
+    result.pqc_hybrid_detected = any(g in PQC_HYBRID_GROUPS for g in lowered_dh)
+    result.pqc_hybrid_recommended = any(g in PQC_HYBRID_GROUPS_RECOMMENDED for g in lowered_dh)
+    result.pqc_hybrid_deprecated_only = result.pqc_hybrid_detected and not result.pqc_hybrid_recommended
+    result.dh_group_order_issue = _dh_group_order_issue(lowered_dh, tmos_version)
+
+    return result
 
 
 # ── Cert classification ────────────────────────────────────────────────────────────
@@ -441,6 +576,7 @@ def score_ssl_profile(
     attached_virtual_servers: Optional[List[str]] = None,
     green_threshold: float = 85.0,
     key_index: Optional[Dict[str, Dict]] = None,
+    cipher_rule_index: Optional[Dict[str, Dict]] = None,
 ) -> PQCResult:
     full_path = profile.get("fullPath", profile.get("name", "unknown"))
     partition = full_path.strip("/").split("/")[0] if full_path != "unknown" else "Common"
@@ -458,6 +594,7 @@ def score_ssl_profile(
     result.protocol_detection = detection_method
     result.protocols_enabled, _ = _enabled_protocol_versions(profile)
     result.tmos_major_version = _tmos_major_version(profile)
+    tmos_version = _tmos_version_tuple(profile)
 
     cipher_group_path = profile.get("cipherGroup")
     result.cipher_group = cipher_group_path if not tmos_is_unset(cipher_group_path) else "—"
@@ -466,22 +603,39 @@ def score_ssl_profile(
 
     if not tmos_is_unset(cipher_group_path) and cipher_group_path in cipher_group_index:
         result.cipher_source = "cipherGroup"
-        evaluation, non_pfs, pqc_hybrid = _classify_cipher_group(
-            cipher_group_index[cipher_group_path], cipher_group_index
+        group_eval = _classify_cipher_group(
+            cipher_group_index[cipher_group_path], cipher_rule_index or {}, tmos_version
         )
+        result.cipher_evaluation = group_eval.evaluation
+        result.non_pfs_ciphers = group_eval.non_pfs
+        result.pqc_hybrid_detected = group_eval.pqc_hybrid_detected
+        result.pqc_hybrid_recommended = group_eval.pqc_hybrid_recommended
+        result.pqc_hybrid_deprecated_only = group_eval.pqc_hybrid_deprecated_only
+        result.pqc_dh_groups = group_eval.dh_groups
+        result.pqc_dh_group_order_issue = group_eval.dh_group_order_issue
     else:
         result.cipher_source = "ciphers_string"
+        # PQC hybrid key exchange cannot be configured via a traditional
+        # cipher string (K000161408 | K000149577 | K000157923) — the third
+        # return value here is effectively always False in practice; PQC
+        # detection happens exclusively through the cipher-group/rule path
+        # above.
         evaluation, non_pfs, pqc_hybrid = _classify_cipher_string(
             profile.get("ciphers", ""), result.tmos_major_version
         )
+        result.cipher_evaluation = evaluation
+        result.non_pfs_ciphers = non_pfs
+        result.pqc_hybrid_detected = pqc_hybrid
         result.cipher_default_bundle_resolved = (
             not tmos_is_unset(ciphers_raw)
             and str(ciphers_raw).strip().upper() == "DEFAULT"
             and result.tmos_major_version in DEFAULT_CIPHER_BUNDLE_VERSIONS
         )
-    result.cipher_evaluation = evaluation
-    result.non_pfs_ciphers = non_pfs
-    result.pqc_hybrid_detected = pqc_hybrid
+
+    # PQC is only compatible with TLS 1.3 (K000161408 etc.) — a hybrid
+    # group configured with TLS 1.3 disabled is a broken rollout, not a
+    # genuinely active one.
+    result.pqc_hybrid_active = result.pqc_hybrid_detected and ("TLSv1.3" in result.protocols_enabled)
 
     result.cert_findings = _resolve_cert_findings(profile, cert_index, key_index or {})
 
@@ -525,6 +679,12 @@ def _compute_score(result: PQCResult, green_threshold: float) -> None:
     expired_certs = [c for c in result.cert_findings if c.expiry_status == "expired"]
     if expired_certs:
         hard_trigger_keys.append("CERT_EXPIRED")
+
+    # K000161411 / Bug ID 2064505: hybrid KEM group ordered before the
+    # classic DH group causes active TLS 1.2 handshake failures on TMOS
+    # < 21.x — only relevant if this profile still has TLS 1.2 enabled.
+    if result.pqc_dh_group_order_issue and "TLSv1.2" in result.protocols_enabled:
+        hard_trigger_keys.append("PQC_DH_GROUP_ORDER_BUG")
 
     # ── Standalone signals ────────────────────────────────────────────────────
     if result.cipher_evaluation in ("non_pfs_only", "mixed"):
@@ -586,20 +746,39 @@ def _compute_score(result: PQCResult, green_threshold: float) -> None:
             f"{LONG_VALIDITY_REMAINING_DAYS} days of validity remaining.",
         )
 
-    if not result.pqc_hybrid_detected:
+    # PQC hybrid status — mutually exclusive states, most-specific first:
+    if result.pqc_hybrid_detected and not result.pqc_hybrid_active:
+        _add(
+            "pqc_hybrid_inactive_tls13_disabled",
+            float(cats["pqc_hybrid_inactive_tls13_disabled"]["flat"]),
+            f"dh-groups {':'.join(result.pqc_dh_groups)} configured but TLS 1.3 is disabled "
+            "on this profile — the hybrid key exchange can never be negotiated.",
+        )
+    elif result.pqc_hybrid_active and result.pqc_hybrid_deprecated_only:
+        _add(
+            "pqc_hybrid_deprecated_group",
+            float(cats["pqc_hybrid_deprecated_group"]["flat"]),
+            f"dh-groups {':'.join(result.pqc_dh_groups)} — only the deprecated X25519KYBER768 "
+            "group is present, no ML-KEM (X25519MLKEM768) group.",
+        )
+    elif not result.pqc_hybrid_active:
         _add(
             "no_pqc_hybrid_support",
             float(cats["no_pqc_hybrid_support"]["flat"]),
-            "No PQC-hybrid key exchange group detected in the cipher configuration.",
+            "No PQC-hybrid key exchange group detected in the cipher rule's dh-groups.",
         )
+    # else: hybrid active with a recommended (ML-KEM) group and TLS 1.3
+    # enabled — fully "PQC enabled" per current guidance, no deduction.
 
     raw_score = max(0.0, round(100.0 - total_deduction, 1))
     final_score = raw_score if not hard_trigger_keys else min(raw_score, float(hard_trigger_cap))
 
     # The top band is named/labeled around PQC-hybrid readiness — a profile
-    # must not be able to reach it purely on classical hygiene. Cap below
-    # the PQC_READY floor whenever no hybrid group was actually detected.
-    if not result.pqc_hybrid_detected:
+    # must not be able to reach it purely on classical hygiene. Only a
+    # genuinely active PQC-hybrid configuration (dh-groups present AND
+    # TLS 1.3 enabled) unlocks it — a hybrid group configured with TLS 1.3
+    # disabled is non-functional and must not count.
+    if not result.pqc_hybrid_active:
         final_score = min(final_score, float(green_threshold) - 1.0)
 
     tier = _score_to_band(final_score, bool(hard_trigger_keys), green_threshold)
@@ -669,7 +848,7 @@ def audit_device(
         )
         results.append(score_ssl_profile(
             profile, "client", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold,
-            key_index=bundle.key_index,
+            key_index=bundle.key_index, cipher_rule_index=bundle.cipher_rule_index,
         ))
 
     for profile in bundle.server_ssl_profiles:
@@ -679,7 +858,7 @@ def audit_device(
         )
         results.append(score_ssl_profile(
             profile, "server", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold,
-            key_index=bundle.key_index,
+            key_index=bundle.key_index, cipher_rule_index=bundle.cipher_rule_index,
         ))
 
     _log.info("Scored %d SSL profile(s) total.", len(results))

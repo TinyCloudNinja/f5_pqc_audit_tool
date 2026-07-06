@@ -55,7 +55,17 @@ def _profile_section(result: PQCResult) -> str:
             f"`tmm --clientciphers DEFAULT` on this device if it's running a hotfix level where "
             f"that list may have changed."
         )
-    lines.append(f"- PQC-hybrid key exchange detected: {'yes' if result.pqc_hybrid_detected else 'no'}")
+    if not result.pqc_hybrid_detected:
+        pqc_line = "No PQC-hybrid group in dh-groups"
+    elif not result.pqc_hybrid_active:
+        pqc_line = f"Configured but inactive — TLS 1.3 disabled (dh-groups: {', '.join(result.pqc_dh_groups)})"
+    elif result.pqc_hybrid_deprecated_only:
+        pqc_line = f"Active — deprecated group only, migrate to ML-KEM (dh-groups: {', '.join(result.pqc_dh_groups)})"
+    else:
+        pqc_line = f"Active (ML-KEM / FIPS 203) — dh-groups: {', '.join(result.pqc_dh_groups)}"
+    if result.pqc_dh_group_order_issue:
+        pqc_line += " — DH-group order bug present (K000161411 / Bug 2064505)"
+    lines.append(f"- PQC-hybrid key exchange: {pqc_line}")
     lines.append("")
 
     if result.cert_findings:
@@ -124,16 +134,16 @@ def _endpoint_inventory_table(rows: List[SSLEndpointRow]) -> str:
         return "_No virtual servers with a client-ssl or server-ssl profile attached were found._"
     lines = [
         "| Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
-        "Client TLS Versions | Client Cipher String | Client Cipher Group | "
-        "Server SSL Profile(s) | Server TLS Versions | Server Cipher String(s) | Server Cipher Group(s) | "
+        "Client TLS Versions | Client Cipher String | Client Cipher Group | Client PQC Status | "
+        "Server SSL Profile(s) | Server TLS Versions | Server Cipher String(s) | Server Cipher Group(s) | Server PQC Status | "
         "Cert Ref | Certificate Subject | Certificate SAN | Cert Expiration | Days Remaining |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
             f"| {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
-            f"{r.client_ssl_profile} | {r.client_tls_versions} | `{r.client_cipher_string}` | `{r.client_cipher_group}` | "
-            f"{r.server_ssl_profiles} | {r.server_tls_versions} | `{r.server_cipher_strings}` | `{r.server_cipher_groups}` | "
+            f"{r.client_ssl_profile} | {r.client_tls_versions} | `{r.client_cipher_string}` | `{r.client_cipher_group}` | {r.client_pqc_status} | "
+            f"{r.server_ssl_profiles} | {r.server_tls_versions} | `{r.server_cipher_strings}` | `{r.server_cipher_groups}` | {r.server_pqc_status} | "
             f"{r.cert_ref} | {r.cert_subject} | {r.cert_san} | {r.cert_expiration} | {r.cert_days_remaining} |"
         )
     return "\n".join(lines)
