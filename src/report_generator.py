@@ -54,12 +54,21 @@ def _profile_section(result: PQCResult) -> str:
     if result.cert_findings:
         lines.append("**Certificate chain**")
         lines.append("")
-        lines.append("| Ref | Cert Path | Key Type | Key Bits | Signature Algorithm | Classification |")
-        lines.append("|---|---|---|---|---|---|")
+        lines.append(
+            "| Ref | Cert Path | Subject | SAN | Key Type | Key Bits | Signature Algorithm | "
+            "Classification | Expires | Days Remaining |"
+        )
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for c in result.cert_findings:
+            days_display = (
+                f"EXPIRED {abs(c.days_until_expiration)}d ago"
+                if c.days_until_expiration is not None and c.days_until_expiration < 0
+                else (str(c.days_until_expiration) if c.days_until_expiration is not None else "unknown")
+            )
             lines.append(
-                f"| {c.ref_name} | `{c.cert_path or '—'}` | {c.key_type} | "
-                f"{c.key_bits if c.key_bits else '?'} | {c.signature_algorithm} | {c.classification} |"
+                f"| {c.ref_name} | `{c.cert_path or '—'}` | {c.subject} | {c.san} | {c.key_type} | "
+                f"{c.key_bits if c.key_bits else '?'} | {c.signature_algorithm} | {c.classification} | "
+                f"{c.expiration_date} | {days_display} |"
             )
         lines.append("")
 
@@ -110,15 +119,15 @@ def _endpoint_inventory_table(rows: List[SSLEndpointRow]) -> str:
         "| Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
         "Client TLS Versions | Client Cipher String | Client Cipher Group | "
         "Server SSL Profile(s) | Server TLS Versions | Server Cipher String(s) | Server Cipher Group(s) | "
-        "Cert Ref | Certificate Subject | Certificate SAN |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "Cert Ref | Certificate Subject | Certificate SAN | Cert Expiration | Days Remaining |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
             f"| {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
             f"{r.client_ssl_profile} | {r.client_tls_versions} | `{r.client_cipher_string}` | `{r.client_cipher_group}` | "
             f"{r.server_ssl_profiles} | {r.server_tls_versions} | `{r.server_cipher_strings}` | `{r.server_cipher_groups}` | "
-            f"{r.cert_ref} | {r.cert_subject} | {r.cert_san} |"
+            f"{r.cert_ref} | {r.cert_subject} | {r.cert_san} | {r.cert_expiration} | {r.cert_days_remaining} |"
         )
     return "\n".join(lines)
 

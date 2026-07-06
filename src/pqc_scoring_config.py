@@ -117,6 +117,25 @@ MIN_RSA_KEY_BITS: int = 2048     # below this: hard trigger (broken by classical
 RECOMMENDED_RSA_KEY_BITS: int = 3072  # CNSA 2.0 baseline for RSA through the transition period
 MIN_EC_KEY_BITS: int = 256
 
+# ── Certificate validity / expiration thresholds ─────────────────────────────────
+#
+# Note: `sys/crypto/cert` exposes `expiration` (notAfter) but not notBefore —
+# confirmed against a live BIG-IP 17.5.1.5 GET response. The tool can
+# therefore report *remaining* validity precisely, but cannot compute the
+# certificate's original issued-for duration (notAfter - notBefore) from
+# this endpoint alone.
+EXPIRING_SOON_DAYS: int = 30
+
+# Current CA/Browser Forum maximum validity period for publicly-trusted TLS
+# certificates (~13 months). A certificate with more days remaining than
+# this was issued under — or is still within — a long-validity regime.
+# Long-lived certificates are a forward-looking crypto-agility concern for
+# the PQC transition: fleets anticipate CA guidance moving toward much
+# shorter lifetimes (whispered targets range from 90 days down to hours),
+# and a fleet still issuing long-lived certs today will have more/harder
+# rotations to do whenever that shift lands.
+LONG_VALIDITY_REMAINING_DAYS: int = 398
+
 # ── Status ladder ────────────────────────────────────────────────────────────────
 # Four bands, most-urgent first. Thresholds are inclusive, 0-100 Posture Score.
 PQC_SCORING_CONFIG: dict = {
@@ -178,6 +197,15 @@ PQC_SCORING_CONFIG: dict = {
                 "attacks; browsers and clients increasingly reject them."
             ),
             "remediation": "Reissue the certificate with a SHA-256 (or stronger) signature.",
+        },
+        "CERT_EXPIRED": {
+            "label": "Certificate has already expired",
+            "description": (
+                "This certificate's expiration date has passed. Clients that "
+                "enforce expiration (essentially all of them) will reject the "
+                "handshake."
+            ),
+            "remediation": "Reissue and deploy a replacement certificate immediately.",
         },
     },
 
@@ -244,9 +272,12 @@ PQC_SCORING_CONFIG: dict = {
         "cert_metadata_unknown": {
             "label": "Certificate key size or signature algorithm not reported by the API",
             "description": (
-                "This TMOS version's ssl-cert object did not expose keySize "
-                "and/or signatureAlgorithm fields, so key-strength/signature "
-                "posture for this certificate could not be evaluated."
+                "This TMOS version's sys/crypto/cert or sys/crypto/key object "
+                "did not expose keySize and/or signatureAlgorithm fields, so "
+                "key-strength/signature posture for this certificate could "
+                "not be evaluated. Signature algorithm in particular is not "
+                "exposed by sys/crypto/cert on a confirmed live 17.5.1.5 "
+                "device — this is expected, not a bug, on that version."
             ),
             "remediation": (
                 "Verify this certificate's key size and signature algorithm "
@@ -255,6 +286,35 @@ PQC_SCORING_CONFIG: dict = {
             ),
             "flat": 3,
             "max_deduction": 3,
+        },
+        "cert_expiring_soon": {
+            "label": f"Certificate expires within {EXPIRING_SOON_DAYS} days",
+            "description": (
+                "This certificate's remaining validity window is short "
+                "enough to require near-term action to avoid an outage."
+            ),
+            "remediation": "Renew and redeploy the certificate before it expires.",
+            "flat": 15,
+            "max_deduction": 15,
+        },
+        "cert_long_remaining_validity": {
+            "label": f"Certificate has more than {LONG_VALIDITY_REMAINING_DAYS} days of validity remaining",
+            "description": (
+                "Long-lived certificates are a forward-looking crypto-agility "
+                "signal for the PQC transition, not a current security failure: "
+                "CA guidance is expected to keep shortening maximum validity "
+                "periods, and a fleet accustomed to long-lived certs will have "
+                "more rotations to do, done less often, whenever that shift "
+                "lands. Low weight — this is about transition readiness, not "
+                "today's posture."
+            ),
+            "remediation": (
+                "No action required today. When renewing, consider whether "
+                "shorter-lived issuance (and the automation to support it) is "
+                "worth adopting ahead of anticipated CA/Browser Forum changes."
+            ),
+            "flat": 4,
+            "max_deduction": 4,
         },
     },
 }

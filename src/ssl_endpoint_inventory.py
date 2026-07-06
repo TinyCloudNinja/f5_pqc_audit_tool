@@ -17,11 +17,12 @@ settings are shown rather than only whichever one is "active".
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import crypto_inventory as inv
-from .pqc_auditor import _enabled_protocol_versions
+from .pqc_auditor import _enabled_protocol_versions, _parse_tmos_cert_expiration
 from .utils import get_logger, tmos_is_unset
 
 _log = get_logger("ssl_endpoint_inventory")
@@ -50,6 +51,8 @@ class SSLEndpointRow:
     cert_ref: str
     cert_subject: str
     cert_san: str
+    cert_expiration: str
+    cert_days_remaining: str
 
 
 # ── Destination parsing ────────────────────────────────────────────────────────
@@ -115,31 +118,18 @@ def _tls_versions_display(profile: Dict) -> str:
     return ", ".join(enabled) if enabled else "None enabled"
 
 
-def _cert_subject_and_san(cert_obj: Optional[Dict]) -> tuple:
+def _cert_expiration_display(cert_obj: Optional[Dict]) -> tuple:
+    """Returns (expiration_date_display, days_remaining_display)."""
     if not cert_obj:
         return _UNKNOWN, _UNKNOWN
-
-    subject = (
-        cert_obj.get("subject")
-        or cert_obj.get("commonName")
-        or cert_obj.get("certificateKeyCommonName")
-        or _UNKNOWN
-    )
-
-    san_raw = (
-        cert_obj.get("subjectAlternativeName")
-        or cert_obj.get("sanList")
-        or cert_obj.get("san")
-        or cert_obj.get("alternateNames")
-    )
-    if isinstance(san_raw, list):
-        san = ", ".join(str(s) for s in san_raw) if san_raw else "None reported"
-    elif isinstance(san_raw, str) and san_raw.strip():
-        san = san_raw.strip()
-    else:
-        san = "None reported"
-
-    return subject, san
+    api_raw = cert_obj.get("apiRawValues") or {}
+    expiration_raw = api_raw.get("expiration") or cert_obj.get("expiration")
+    exp_dt = _parse_tmos_cert_expiration(expiration_raw)
+    if exp_dt is None:
+        return _UNKNOWN, _UNKNOWN
+    days = (exp_dt - datetime.now(timezone.utc)).days
+    days_display = f"EXPIRED {abs(days)} day(s) ago" if days < 0 else str(days)
+    return exp_dt.strftime("%Y-%m-%d"), days_display
 
 
 def _matched_profiles(refs: List[Dict], vs_partition: str, index: Dict[str, Dict]) -> List[Dict]:
@@ -201,19 +191,21 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                         profile.get("name", "unknown"), client_tls_versions,
                         client_cipher_string, client_cipher_group,
                         server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
-                        "—", "No certificate configured", "No certificate configured",
+                        "—", "No certificate configured", "No certificate configured", "—", "—",
                     ))
                     continue
                 for entry in chain:
                     cert_ref = str(entry.get("cert", ""))
                     cert_obj = inv.lookup_cert(bundle.cert_index, cert_ref)
-                    subject, san = _cert_subject_and_san(cert_obj)
+                    subject = inv.compose_cert_subject(cert_obj)
+                    san = inv.extract_cert_san(cert_obj)
+                    expiration, days_remaining = _cert_expiration_display(cert_obj)
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
                         profile.get("name", "unknown"), client_tls_versions,
                         client_cipher_string, client_cipher_group,
                         server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
-                        entry.get("name", "default"), subject, san,
+                        entry.get("name", "default"), subject, san, expiration, days_remaining,
                     ))
         else:
             # Server-ssl only: no client-side TLS termination on this VS
@@ -222,7 +214,7 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                 vs_name, vs_partition, vs_full, virtual_ip, port,
                 "—", "—", "—", "—",
                 server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
-                "—", "—", "—",
+                "—", "—", "—", "—", "—",
             ))
 
     rows.sort(key=lambda r: (r.vs_partition.lower(), r.vs_name.lower(), r.client_ssl_profile.lower()))

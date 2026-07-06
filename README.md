@@ -38,7 +38,8 @@ combination rather than collapsing a multi-cert VS into one ambiguous row.
 Columns: Virtual Server, Partition, Virtual IP, Port, Client SSL Profile,
 Client TLS Versions, Client Cipher String, Client Cipher Group, Server SSL
 Profile(s), Server TLS Versions, Server Cipher String(s), Server Cipher
-Group(s), Cert Ref, Certificate Subject, Certificate SAN.
+Group(s), Cert Ref, Certificate Subject, Certificate SAN, Cert Expiration,
+Days Remaining.
 
 **Cipher String and Cipher Group are reported separately, for both
 client-ssl and server-ssl**, rather than only whichever one is "active".
@@ -115,11 +116,23 @@ For every `client-ssl` and `server-ssl` profile on the device:
    signal, not a failure.
 4. **Certificate key size** — flags RSA keys under 2048 bits (hard trigger)
    and under the 3072-bit CNSA 2.0 transition baseline (lower-weight
-   signal).
+   signal). Sourced from the dedicated `sys/crypto/key` object (more
+   authoritative than a cert's own redundant copy — see below).
 5. **Certificate signature algorithm** — flags MD5/SHA-1 signatures (hard
    trigger); notes SHA-256+/ECDSA as "strong classical, not yet
    quantum-resistant"; recognizes ML-DSA/SLH-DSA as PQC-ready the moment a
-   device reports one.
+   device reports one. **In practice this is usually `unknown`** — see
+   "Confirmed against live device output" below.
+6. **Certificate expiration** — reports the expiration date and days
+   remaining for every certificate; flags an already-expired certificate
+   as a hard trigger, one expiring within 30 days as a moderate finding,
+   and — as a low-weight, forward-looking signal — a certificate with more
+   than 398 days (the current CA/Browser Forum max for public certs)
+   remaining validity, framed around PQC-transition crypto-agility: CA
+   guidance is expected to keep shortening maximum validity, and a fleet
+   accustomed to long-lived certs will have more/harder rotations to do
+   whenever that shift lands. This is about **remaining** validity only —
+   see the note on original issued-for duration below.
 
 Scoring model, thresholds, and all classification tables live in
 `src/pqc_scoring_config.py` — tune there without touching scorer logic.
@@ -127,9 +140,8 @@ Scoring model, thresholds, and all classification tables live in
 ## Confirmed against live device output
 
 The field-name/shape assumptions below aren't guesses — they were checked
-against real GET responses from a BIG-IP 17.5.1.5 device
-(`/mgmt/tm/ltm/profile/client-ssl` and `/mgmt/tm/ltm/profile/server-ssl`),
-which caught two real bugs before this was tested against actual devices:
+against real GET responses from a BIG-IP 17.5.1.5 device, which caught
+real bugs before this was tested against actual devices:
 
 - **Protocol options live under `tmOptions`, not `options`.** It's a
   tmsh-style curly-brace *string* (`"{ dont-insert-empty-fragments
@@ -147,18 +159,37 @@ which caught two real bugs before this was tested against actual devices:
   `cipherGroup: "none"` was previously mislabeled as using a cipher group
   literally named "none" instead of falling through to its real `ciphers`
   value).
-- **`certKeyChain` cert references may or may not carry a `.crt` suffix**
-  relative to the matching `sys/file/ssl-cert` object's `fullPath` —
-  `crypto_inventory.lookup_cert()` tries both forms rather than assuming
-  one, and falls back to the profile-level `cert`/`key` fields when
-  `certKeyChain` is absent entirely (older TMOS versions / simpler
-  configs).
+- **Certificate/key metadata lives at `/mgmt/tm/sys/crypto/cert` and
+  `/mgmt/tm/sys/crypto/key`** — two separate objects, not the single
+  `/mgmt/tm/sys/file/ssl-cert` object this tool originally assumed. The
+  cert object carries `commonName`/`organization`/`ou`/`state`/`country`/
+  `emailAddress` (composed into a Subject DN — there's no single
+  pre-composed "subject" string), `subjectAlternativeName`, and
+  `expiration`, plus a redundant key-size/type copy under `apiRawValues`;
+  the key object (`keySize`/`keyType`/`securityType`) is the more
+  authoritative source since a cert's `cert`/`key` certKeyChain references
+  can point at differently-named objects. Confirmed: `certKeyChain`
+  references match these objects' `fullPath` **exactly**, with no
+  `.crt`/`.key` suffix (unlike `sys/file/ssl-cert`, which does use one) —
+  `crypto_inventory.lookup_cert()`/`lookup_key()` still try the suffixed
+  form defensively, but it wasn't needed on the confirmed device.
+- **`sys/crypto/cert` does not expose a signature algorithm field.** On a
+  confirmed live device, signature classification is `unknown` for every
+  certificate — this is expected behavior on that endpoint, not a bug.
+  The classifier still checks a couple of alternate field names in case
+  another TMOS version/endpoint exposes one.
+- **`sys/crypto/cert` exposes `expiration` (notAfter) but no notBefore
+  field at all.** Remaining validity (days until expiration) is fully
+  computable and reported precisely; the certificate's *original
+  issued-for duration* (notAfter − notBefore) is not derivable from this
+  endpoint and is not reported — reporting a guessed value would violate
+  this tool's "don't fabricate confidence" principle. If your device
+  exposes notBefore some other way, that would let a future version
+  report true issuance duration rather than only remaining validity.
 
 These are locked in as regression tests in `tests/test_pqc_auditor.py` and
-`tests/test_ssl_endpoint_inventory.py` using trimmed real payload
-fixtures. If you have `/mgmt/tm/sys/file/ssl-cert` output handy, sharing
-it would let the `.crt`-suffix assumption above be verified directly
-rather than defended against on both sides.
+`tests/test_ssl_endpoint_inventory.py` using trimmed real payload fixtures
+(including the exact cert/key JSON captured from a live device).
 
 ## Known limitations (read before relying on this for compliance sign-off)
 
@@ -173,21 +204,27 @@ rather than defended against on both sides.
   nested groups. Extend `_classify_cipher_group` in `src/pqc_auditor.py`
   if your fleet uses deeply nested custom cipher groups.
 - **Certificate key size / signature algorithm depend on what your TMOS
-  version's `/mgmt/tm/sys/file/ssl-cert` endpoint reports.** Some versions
-  omit `keySize`/`signatureAlgorithm` metadata entirely. Because this tool
-  is GET-only by design, it does not export/download and parse the PEM to
-  fill the gap — profiles with missing metadata are flagged
-  `cert_metadata_unknown` for manual verification rather than silently
-  passed.
+  version's `sys/crypto/cert`/`sys/crypto/key` endpoints report.** A
+  confirmed live device omits signature algorithm entirely; other versions
+  may differ. Because this tool is GET-only by design, it does not
+  export/download and parse the PEM to fill the gap — profiles with
+  missing metadata are flagged `cert_metadata_unknown` for manual
+  verification rather than silently passed.
+- **Certificate issued-for duration isn't reported, only remaining
+  validity.** `sys/crypto/cert` has no notBefore field — see "Confirmed
+  against live device output" above.
 - **PQC-hybrid group names are a manually maintained set**
   (`PQC_HYBRID_GROUPS` in `pqc_scoring_config.py`) since there's no
   standard registry endpoint on BIG-IP to query supported groups from.
   Update it as your TMOS versions add new hybrid groups.
-- **Certificate Subject/SAN field names are best-effort.** `ssl_endpoint_inventory.py`
-  checks several plausible TMOS field names (`subject`/`commonName`,
-  `subjectAlternativeName`/`sanList`/`san`) since the exact key varies by
-  version; if none are present the cell reads "Unknown — not reported by
-  API" rather than a blank or fabricated value.
+- **Certificate Subject/SAN composition is best-effort across TMOS
+  versions.** `crypto_inventory.compose_cert_subject()`/`extract_cert_san()`
+  build the Subject DN from `commonName`/`organization`/`ou`/`state`/
+  `country`/`emailAddress` (the confirmed live-device shape) with a
+  fallback to a single `subject` field for other versions, and check
+  `subjectAlternativeName`/`sanList`/`san`/`alternateNames` for SAN; if
+  none are present the cell reads "Unknown — not reported by API" rather
+  than a blank or fabricated value.
 - **Virtual server destination parsing is best-effort for named virtual
   addresses.** IPv4, IPv6 (BIG-IP's `.`-before-port convention), and
   route-domain (`%id`) destinations are parsed correctly; a destination

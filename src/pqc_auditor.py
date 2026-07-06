@@ -8,14 +8,17 @@ profile's PQC readiness is evaluated against fixed classification rules
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from .pqc_scoring_config import (
     ALL_PROTOCOL_TOKENS,
     CLASSICAL_SIGNATURE_ALGOS,
+    EXPIRING_SOON_DAYS,
     FORWARD_SECRET_PREFIXES,
     LEGACY_PROTOCOLS,
+    LONG_VALIDITY_REMAINING_DAYS,
     MIN_EC_KEY_BITS,
     MIN_RSA_KEY_BITS,
     OPTIONS_DISABLE_TOKENS,
@@ -38,6 +41,17 @@ class CertFinding:
     key_bits: Optional[int] = None
     signature_algorithm: str = "unknown"
     classification: str = "unknown"    # weak | classical | pqc | unknown
+
+    subject: str = "unknown"
+    san: str = "unknown"
+
+    # `sys/crypto/cert` exposes expiration (notAfter) but not notBefore, so
+    # remaining validity is computable but the certificate's original
+    # issued-for duration is not — see pqc_scoring_config module docstring.
+    expiration_raw: str = "unknown"        # original API string
+    expiration_date: str = "unknown"       # normalized "YYYY-MM-DD", or "unknown" if unparseable
+    days_until_expiration: Optional[int] = None  # negative = already expired
+    expiry_status: str = "unknown"         # "expired" | "expiring_soon" | "ok" | "unknown"
 
 
 @dataclass
@@ -247,20 +261,76 @@ def _classify_cipher_group(group: Dict, group_index: Dict[str, Dict]) -> tuple:
 
 # ── Cert classification ────────────────────────────────────────────────────────────
 
-def _classify_cert(ref_name: str, cert_path: str, cert_obj: Optional[Dict]) -> CertFinding:
+def _normalize_key_type(raw) -> str:
+    """
+    Normalizes both `sys/crypto/key`'s keyType (e.g. "rsa-private") and
+    `sys/crypto/cert`'s apiRawValues.publicKeyType (e.g. "RSA") to a plain
+    "rsa" | "ecdsa" | "unknown".
+    """
+    text = str(raw or "").lower()
+    if "rsa" in text:
+        return "rsa"
+    if "ec" in text:  # covers "ecdsa", "ec-private", etc.
+        return "ecdsa"
+    return "unknown"
+
+
+def _parse_tmos_cert_expiration(raw) -> Optional[datetime]:
+    """
+    Parse `sys/crypto/cert`'s `expiration` field — an OpenSSL ASN1_TIME
+    print string, e.g. "Jul  3 15:14:03 2027 GMT" (confirmed against a
+    live BIG-IP 17.5.1.5 GET response; note OpenSSL space-pads single-digit
+    days rather than zero-padding them — Python's %d handles that form).
+    Returns a timezone-aware UTC datetime, or None if absent/unparseable —
+    callers must not treat None as "does not expire".
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.upper().endswith("GMT"):
+        text = text[:-3].strip()
+    try:
+        dt = datetime.strptime(text, "%b %d %H:%M:%S %Y")
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc)
+
+
+def _classify_cert(
+    ref_name: str,
+    cert_path: str,
+    cert_obj: Optional[Dict],
+    key_obj: Optional[Dict] = None,
+) -> CertFinding:
+    from .crypto_inventory import compose_cert_subject, extract_cert_san
+
     finding = CertFinding(ref_name=ref_name, cert_path=cert_path)
     if not cert_obj:
         return finding
 
-    key_bits = cert_obj.get("keySize") or cert_obj.get("keyBits")
-    sig_algo_raw = str(cert_obj.get("signatureAlgorithm") or cert_obj.get("subjectSignatureAlgorithm") or "").lower()
-    key_type_raw = str(cert_obj.get("keyType") or "").lower()
+    api_raw = cert_obj.get("apiRawValues") or {}
 
-    finding.key_bits = int(key_bits) if isinstance(key_bits, (int, float, str)) and str(key_bits).isdigit() else None
-    finding.signature_algorithm = sig_algo_raw or "unknown"
-    finding.key_type = "rsa" if "rsa" in key_type_raw or "rsa" in sig_algo_raw else (
-        "ecdsa" if "ec" in key_type_raw or "ecdsa" in sig_algo_raw else "unknown"
+    # Key size/type: prefer the dedicated sys/crypto/key object (more
+    # authoritative — a cert's cert/key certKeyChain references can point
+    # at differently-named objects) and fall back to the cert's own
+    # apiRawValues copy.
+    key_bits_raw = (key_obj or {}).get("keySize") or api_raw.get("certificateKeySize") or cert_obj.get("keySize")
+    finding.key_bits = (
+        int(key_bits_raw) if isinstance(key_bits_raw, (int, float, str)) and str(key_bits_raw).isdigit() else None
     )
+    key_type_raw = (key_obj or {}).get("keyType") or api_raw.get("publicKeyType") or cert_obj.get("keyType")
+    finding.key_type = _normalize_key_type(key_type_raw)
+
+    # sys/crypto/cert does not expose a signature algorithm field on a
+    # confirmed live 17.5.1.5 device — these fallbacks are kept in case
+    # another TMOS version/endpoint does.
+    sig_algo_raw = str(
+        cert_obj.get("signatureAlgorithm")
+        or cert_obj.get("subjectSignatureAlgorithm")
+        or api_raw.get("signatureAlgorithm")
+        or ""
+    ).lower()
+    finding.signature_algorithm = sig_algo_raw or "unknown"
 
     if sig_algo_raw in PQC_SIGNATURE_ALGOS:
         finding.classification = "pqc"
@@ -271,27 +341,51 @@ def _classify_cert(ref_name: str, cert_path: str, cert_obj: Optional[Dict]) -> C
     else:
         finding.classification = "unknown"
 
+    finding.subject = compose_cert_subject(cert_obj)
+    finding.san = extract_cert_san(cert_obj)
+
+    expiration_raw = api_raw.get("expiration") or cert_obj.get("expiration")
+    if expiration_raw:
+        finding.expiration_raw = str(expiration_raw)
+    exp_dt = _parse_tmos_cert_expiration(expiration_raw)
+    if exp_dt is not None:
+        finding.expiration_date = exp_dt.strftime("%Y-%m-%d")
+        days = (exp_dt - datetime.now(timezone.utc)).days
+        finding.days_until_expiration = days
+        if days < 0:
+            finding.expiry_status = "expired"
+        elif days <= EXPIRING_SOON_DAYS:
+            finding.expiry_status = "expiring_soon"
+        else:
+            finding.expiry_status = "ok"
+
     return finding
 
 
-def _resolve_cert_findings(profile: Dict, cert_index: Dict[str, Dict]) -> List[CertFinding]:
-    from .crypto_inventory import lookup_cert
+def _resolve_cert_findings(
+    profile: Dict,
+    cert_index: Dict[str, Dict],
+    key_index: Dict[str, Dict],
+) -> List[CertFinding]:
+    from .crypto_inventory import lookup_cert, lookup_key
 
     chain = profile.get("certKeyChain", [])
     if not isinstance(chain, list) or not chain:
         # Older TMOS versions / simpler configs may only populate the
-        # profile-level `cert` field rather than certKeyChain.
+        # profile-level `cert`/`key` fields rather than certKeyChain.
         top_level_cert = profile.get("cert")
         if not tmos_is_unset(top_level_cert):
-            chain = [{"name": "default", "cert": top_level_cert}]
+            chain = [{"name": "default", "cert": top_level_cert, "key": profile.get("key")}]
         else:
             return []
 
     findings = []
     for entry in chain:
         cert_ref = entry.get("cert", "")
+        key_ref = entry.get("key", "")
         cert_obj = lookup_cert(cert_index, cert_ref)
-        findings.append(_classify_cert(entry.get("name", "default"), cert_ref, cert_obj))
+        key_obj = lookup_key(key_index, key_ref) if key_ref and not tmos_is_unset(key_ref) else None
+        findings.append(_classify_cert(entry.get("name", "default"), cert_ref, cert_obj, key_obj))
     return findings
 
 
@@ -304,6 +398,7 @@ def score_ssl_profile(
     cipher_group_index: Dict[str, Dict],
     attached_virtual_servers: Optional[List[str]] = None,
     green_threshold: float = 85.0,
+    key_index: Optional[Dict[str, Dict]] = None,
 ) -> PQCResult:
     full_path = profile.get("fullPath", profile.get("name", "unknown"))
     partition = full_path.strip("/").split("/")[0] if full_path != "unknown" else "Common"
@@ -338,7 +433,7 @@ def score_ssl_profile(
     result.non_pfs_ciphers = non_pfs
     result.pqc_hybrid_detected = pqc_hybrid
 
-    result.cert_findings = _resolve_cert_findings(profile, cert_index)
+    result.cert_findings = _resolve_cert_findings(profile, cert_index, key_index or {})
 
     _compute_score(result, green_threshold)
     return result
@@ -377,6 +472,10 @@ def _compute_score(result: PQCResult, green_threshold: float) -> None:
     if weak_sig_certs:
         hard_trigger_keys.append("WEAK_SIGNATURE_ALGORITHM")
 
+    expired_certs = [c for c in result.cert_findings if c.expiry_status == "expired"]
+    if expired_certs:
+        hard_trigger_keys.append("CERT_EXPIRED")
+
     # ── Standalone signals ────────────────────────────────────────────────────
     if result.cipher_evaluation in ("non_pfs_only", "mixed"):
         n = len(result.non_pfs_ciphers)
@@ -413,6 +512,28 @@ def _compute_score(result: PQCResult, green_threshold: float) -> None:
             "cert_metadata_unknown",
             float(cats["cert_metadata_unknown"]["flat"]),
             f"{len(unknown_certs)} certificate(s) had no keySize/signatureAlgorithm reported by the API.",
+        )
+
+    expiring_soon_certs = [c for c in result.cert_findings if c.expiry_status == "expiring_soon"]
+    if expiring_soon_certs:
+        soonest = min(c.days_until_expiration for c in expiring_soon_certs)
+        _add(
+            "cert_expiring_soon",
+            float(cats["cert_expiring_soon"]["flat"]),
+            f"{len(expiring_soon_certs)} certificate(s) expiring within {EXPIRING_SOON_DAYS} days "
+            f"(soonest: {soonest} day(s)).",
+        )
+
+    long_validity_certs = [
+        c for c in result.cert_findings
+        if c.days_until_expiration is not None and c.days_until_expiration > LONG_VALIDITY_REMAINING_DAYS
+    ]
+    if long_validity_certs:
+        _add(
+            "cert_long_remaining_validity",
+            float(cats["cert_long_remaining_validity"]["flat"]),
+            f"{len(long_validity_certs)} certificate(s) with more than "
+            f"{LONG_VALIDITY_REMAINING_DAYS} days of validity remaining.",
         )
 
     if not result.pqc_hybrid_detected:
@@ -497,7 +618,8 @@ def audit_device(
             if vs_list is not None else None
         )
         results.append(score_ssl_profile(
-            profile, "client", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold
+            profile, "client", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold,
+            key_index=bundle.key_index,
         ))
 
     for profile in bundle.server_ssl_profiles:
@@ -506,7 +628,8 @@ def audit_device(
             if vs_list is not None else None
         )
         results.append(score_ssl_profile(
-            profile, "server", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold
+            profile, "server", bundle.cert_index, bundle.cipher_group_index, attached, green_threshold,
+            key_index=bundle.key_index,
         ))
 
     _log.info("Scored %d SSL profile(s) total.", len(results))

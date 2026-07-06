@@ -54,7 +54,7 @@ _ENDPOINT_HEADERS = [
     "Virtual Server", "Partition", "Virtual IP", "Port",
     "Client SSL Profile", "Client TLS Versions", "Client Cipher String", "Client Cipher Group",
     "Server SSL Profile(s)", "Server TLS Versions", "Server Cipher String(s)", "Server Cipher Group(s)",
-    "Cert Ref", "Certificate Subject", "Certificate SAN",
+    "Cert Ref", "Certificate Subject", "Certificate SAN", "Cert Expiration", "Days Remaining",
 ]
 
 
@@ -74,7 +74,7 @@ def _build_endpoint_table(rows: List[SSLEndpointRow]) -> str:
             r.vs_name, r.vs_partition, r.virtual_ip, r.service_port,
             r.client_ssl_profile, r.client_tls_versions, r.client_cipher_string, r.client_cipher_group,
             r.server_ssl_profiles, r.server_tls_versions, r.server_cipher_strings, r.server_cipher_groups,
-            r.cert_ref, r.cert_subject, r.cert_san,
+            r.cert_ref, r.cert_subject, r.cert_san, r.cert_expiration, r.cert_days_remaining,
         ]
         tds = "".join(f"<td>{_esc(c)}</td>" for c in cells)
         tds += "<td class='no-export'><button type='button' class='btn-row-copy' title='Copy this row (tab-separated, paste into Excel)'>Copy row</button></td>"
@@ -158,17 +158,24 @@ def _cert_findings_table(result: PQCResult) -> str:
         return "<p class='muted'>No certificate/key chain configured on this profile.</p>"
     rows = []
     for c in result.cert_findings:
+        days_display = (
+            f"EXPIRED {abs(c.days_until_expiration)}d ago" if c.days_until_expiration is not None and c.days_until_expiration < 0
+            else (str(c.days_until_expiration) if c.days_until_expiration is not None else "unknown")
+        )
         rows.append(
             "<tr>"
             f"<td>{_esc(c.ref_name)}</td><td><code>{_esc(c.cert_path or '—')}</code></td>"
+            f"<td>{_esc(c.subject)}</td><td>{_esc(c.san)}</td>"
             f"<td>{_esc(c.key_type)}</td><td>{_esc(c.key_bits if c.key_bits else '?')}</td>"
             f"<td>{_esc(c.signature_algorithm)}</td><td>{_esc(c.classification)}</td>"
+            f"<td>{_esc(c.expiration_date)}</td><td>{_esc(days_display)}</td>"
             "</tr>"
         )
     return (
         "<table class='findings'>"
-        "<thead><tr><th>Ref</th><th>Cert Path</th><th>Key Type</th><th>Key Bits</th>"
-        "<th>Signature Algorithm</th><th>Classification</th></tr></thead>"
+        "<thead><tr><th>Ref</th><th>Cert Path</th><th>Subject</th><th>SAN</th>"
+        "<th>Key Type</th><th>Key Bits</th><th>Signature Algorithm</th><th>Classification</th>"
+        "<th>Expires</th><th>Days Remaining</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody>"
         "</table>"
     )

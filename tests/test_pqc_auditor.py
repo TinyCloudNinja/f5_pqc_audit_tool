@@ -1,9 +1,12 @@
+from datetime import datetime, timedelta, timezone
+
 from src.crypto_inventory import lookup_cert
 from src.pqc_auditor import (
     _classify_cert,
     _classify_cipher_string,
     _enabled_legacy_protocols,
     _enabled_protocol_versions,
+    _parse_tmos_cert_expiration,
     _parse_tmos_option_set,
     score_ssl_profile,
 )
@@ -290,3 +293,165 @@ def test_real_client_ssl_profile_cert_lookup_with_crt_suffix_variance():
     cert_obj = lookup_cert(cert_index, "/Common/my-selfsigned-cert")
     assert cert_obj is not None
     assert cert_obj["keySize"] == 2048
+
+
+# ── Regression: real sys/crypto/cert + sys/crypto/key API captures ──────────────
+#
+# These are separate endpoints entirely from what earlier tests assumed
+# (sys/file/ssl-cert). Trimmed versions of live GETs against
+# /mgmt/tm/sys/crypto/cert/~Common~my-selfsigned-cert and
+# /mgmt/tm/sys/crypto/key/~Common~my-selfsigned-cert. Notably: no
+# signatureAlgorithm field exists on the cert object, and there is no
+# notBefore field anywhere — only `expiration` (notAfter) — so remaining
+# validity is computable but original issued-for duration is not.
+
+_REAL_CERT_OBJECT = {
+    "kind": "tm:sys:crypto:cert:certstate",
+    "name": "/Common/my-selfsigned-cert",
+    "fullPath": "/Common/my-selfsigned-cert",
+    "apiRawValues": {
+        "certificateKeySize": "2048",
+        "expiration": "Jul  3 15:14:03 2027 GMT",
+        "issuer": "emailAddress=b.vinson@f5.com,CN=ltm.siteb.f5demo.com",
+        "publicKeyType": "RSA",
+    },
+    "commonName": "ltm.siteb.f5demo.com",
+    "country": "US",
+    "emailAddress": "b.vinson@f5.com",
+    "fingerprint": "SHA256/7B:64:1B:63:9B:59:08:3...",
+    "organization": "F5 Government Solutions llc",
+    "ou": "Lab",
+    "state": "VA",
+    "subjectAlternativeName": "DNS:www.f5demo.com",
+}
+
+_REAL_KEY_OBJECT = {
+    "kind": "tm:sys:crypto:key:keystate",
+    "name": "/Common/my-selfsigned-cert",
+    "fullPath": "/Common/my-selfsigned-cert",
+    "keySize": "2048",
+    "keyType": "rsa-private",
+    "securityType": "normal",
+}
+
+
+def test_real_cert_and_key_objects_report_correct_key_size_and_subject():
+    finding = _classify_cert("default", "/Common/my-selfsigned-cert", _REAL_CERT_OBJECT, _REAL_KEY_OBJECT)
+
+    assert finding.key_bits == 2048
+    assert finding.key_type == "rsa"
+    # No signature algorithm field exists on this endpoint -> honest
+    # "unknown", not fabricated from the issuer string or guessed.
+    assert finding.signature_algorithm == "unknown"
+    assert finding.classification == "unknown"
+    assert finding.subject == (
+        "CN=ltm.siteb.f5demo.com, O=F5 Government Solutions llc, OU=Lab, "
+        "ST=VA, C=US, emailAddress=b.vinson@f5.com"
+    )
+    assert finding.san == "DNS:www.f5demo.com"
+
+
+def test_real_cert_object_key_size_prefers_dedicated_key_object():
+    # The cert's own apiRawValues copy would be wrong here if used instead
+    # of the dedicated key object — the key object is more authoritative
+    # since certKeyChain cert/key references can point at different names.
+    cert_obj = dict(_REAL_CERT_OBJECT)
+    cert_obj["apiRawValues"] = dict(cert_obj["apiRawValues"], certificateKeySize="9999")
+    finding = _classify_cert("default", "/Common/x", cert_obj, _REAL_KEY_OBJECT)
+    assert finding.key_bits == 2048
+
+
+def test_real_cert_object_falls_back_to_apiRawValues_when_no_key_object():
+    finding = _classify_cert("default", "/Common/x", _REAL_CERT_OBJECT, key_obj=None)
+    assert finding.key_bits == 2048
+    assert finding.key_type == "rsa"
+
+
+# ── Certificate expiration parsing ───────────────────────────────────────────────
+
+def test_parse_tmos_cert_expiration_double_space_single_digit_day():
+    dt = _parse_tmos_cert_expiration("Jul  3 15:14:03 2027 GMT")
+    assert dt == datetime(2027, 7, 3, 15, 14, 3, tzinfo=timezone.utc)
+
+
+def test_parse_tmos_cert_expiration_single_space_single_digit_day():
+    dt = _parse_tmos_cert_expiration("Jul 3 15:14:03 2027 GMT")
+    assert dt == datetime(2027, 7, 3, 15, 14, 3, tzinfo=timezone.utc)
+
+
+def test_parse_tmos_cert_expiration_two_digit_day():
+    dt = _parse_tmos_cert_expiration("Dec 25 08:00:00 2030 GMT")
+    assert dt == datetime(2030, 12, 25, 8, 0, 0, tzinfo=timezone.utc)
+
+
+def test_parse_tmos_cert_expiration_unparseable_returns_none():
+    assert _parse_tmos_cert_expiration("garbage") is None
+    assert _parse_tmos_cert_expiration(None) is None
+    assert _parse_tmos_cert_expiration("") is None
+
+
+def test_real_cert_expiration_date_and_days_remaining_are_computed():
+    finding = _classify_cert("default", "/Common/my-selfsigned-cert", _REAL_CERT_OBJECT, _REAL_KEY_OBJECT)
+    assert finding.expiration_date == "2027-07-03"
+    expected_exp = _parse_tmos_cert_expiration(_REAL_CERT_OBJECT["apiRawValues"]["expiration"])
+    expected_days = (expected_exp - datetime.now(timezone.utc)).days
+    assert finding.days_until_expiration == expected_days
+    assert finding.expiry_status == "ok"  # far in the future relative to any plausible test run date
+
+
+# ── Expiration-based scoring ──────────────────────────────────────────────────────
+
+def _cert_with_expiration(days_from_now: int) -> dict:
+    exp_dt = datetime.now(timezone.utc) + timedelta(days=days_from_now)
+    return {
+        "apiRawValues": {
+            "certificateKeySize": "3072",
+            "expiration": exp_dt.strftime("%b %d %H:%M:%S %Y GMT"),
+            "publicKeyType": "RSA",
+        },
+        "commonName": "test.example.com",
+    }
+
+
+def _hardened_profile(name: str, cert_ref: str) -> dict:
+    return {
+        "name": name,
+        "fullPath": f"/Common/{name}",
+        "tmOptions": "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }",
+        "ciphers": "ECDHE-RSA-AES128-GCM-SHA256",
+        "certKeyChain": [{"name": "default", "cert": cert_ref}],
+    }
+
+
+def test_expired_cert_is_hard_trigger_and_forces_vulnerable_tier():
+    profile = _hardened_profile("expired-vs", "/Common/expired.crt")
+    cert_index = {"/Common/expired.crt": _cert_with_expiration(-10)}
+    result = score_ssl_profile(profile, "client", cert_index, {})
+    assert result.has_hard_triggers
+    assert any("expired" in c.lower() for c in result.circuit_breakers_triggered)
+    assert result.tier == "PQC_VULNERABLE"
+
+
+def test_expiring_soon_cert_deducts_but_is_not_hard_trigger():
+    profile = _hardened_profile("soon-vs", "/Common/soon.crt")
+    cert_index = {"/Common/soon.crt": _cert_with_expiration(10)}
+    result = score_ssl_profile(profile, "client", cert_index, {})
+    assert not result.has_hard_triggers
+    assert any(f["category"] == "cert_expiring_soon" for f in result.contributing_factors)
+
+
+def test_long_remaining_validity_is_low_weight_informational_not_hard_trigger():
+    profile = _hardened_profile("long-vs", "/Common/long.crt")
+    cert_index = {"/Common/long.crt": _cert_with_expiration(800)}  # well over 398 days
+    result = score_ssl_profile(profile, "client", cert_index, {})
+    assert not result.has_hard_triggers
+    assert any(f["category"] == "cert_long_remaining_validity" for f in result.contributing_factors)
+
+
+def test_comfortable_remaining_validity_has_no_expiration_findings():
+    profile = _hardened_profile("ok-vs", "/Common/ok.crt")
+    cert_index = {"/Common/ok.crt": _cert_with_expiration(200)}  # neither soon nor long
+    result = score_ssl_profile(profile, "client", cert_index, {})
+    categories = {f["category"] for f in result.contributing_factors}
+    assert "cert_expiring_soon" not in categories
+    assert "cert_long_remaining_validity" not in categories

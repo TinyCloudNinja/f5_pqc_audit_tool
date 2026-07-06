@@ -1,9 +1,11 @@
 from src.crypto_inventory import (
     CLIENT_SSL_PATH,
+    CRYPTO_CERT_PATH,
+    CRYPTO_KEY_PATH,
     PARTITION_PATH,
     SERVER_SSL_PATH,
-    SSL_CERT_PATH,
     VIRTUAL_PATH,
+    _partition_of,
     discover_all,
     discover_client_ssl_profiles,
     discover_partitions,
@@ -39,8 +41,13 @@ _CLIENT_SSL = [
 _SERVER_SSL = [
     {"name": "appa-serverssl", "partition": "AppA", "fullPath": "/AppA/appa-serverssl"},
 ]
+# sys/crypto/cert objects have no top-level "partition" field — the
+# partition has to be parsed out of fullPath/name instead (see _partition_of).
 _CERTS = [
-    {"name": "common.crt", "partition": "Common", "fullPath": "/Common/common.crt"},
+    {"name": "/Common/common-cert", "fullPath": "/Common/common-cert"},
+]
+_KEYS = [
+    {"name": "/Common/common-cert", "fullPath": "/Common/common-cert", "keySize": "2048", "keyType": "rsa-private"},
 ]
 _VIRTUALS = [
     {"name": "appa-vs", "partition": "AppA", "fullPath": "/AppA/appa-vs", "destination": "/AppA/10.2.2.2:443",
@@ -53,9 +60,28 @@ def _fake_client():
         PARTITION_PATH: _PARTITIONS_PAYLOAD,
         CLIENT_SSL_PATH: _CLIENT_SSL,
         SERVER_SSL_PATH: _SERVER_SSL,
-        SSL_CERT_PATH: _CERTS,
+        CRYPTO_CERT_PATH: _CERTS,
+        CRYPTO_KEY_PATH: _KEYS,
         VIRTUAL_PATH: _VIRTUALS,
     })
+
+
+# ── Partition derivation (sys/crypto/cert has no "partition" field) ────────────
+
+def test_partition_of_uses_explicit_field_when_present():
+    assert _partition_of({"partition": "AppA", "fullPath": "/Common/x"}) == "AppA"
+
+
+def test_partition_of_falls_back_to_full_path_when_absent():
+    assert _partition_of({"fullPath": "/AppA/my-cert"}) == "AppA"
+
+
+def test_partition_of_falls_back_to_name_when_no_full_path():
+    assert _partition_of({"name": "/AppA/my-cert"}) == "AppA"
+
+
+def test_partition_of_defaults_to_common_when_unparseable():
+    assert _partition_of({}) == "Common"
 
 
 # ── Partition discovery ────────────────────────────────────────────────────────

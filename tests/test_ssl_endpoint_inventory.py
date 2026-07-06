@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from src.crypto_inventory import CryptoDiscoveryBundle
 from src.ssl_endpoint_inventory import build_ssl_endpoint_rows, parse_destination
 
@@ -257,3 +259,90 @@ def test_endpoint_row_tls_versions_unknown_when_undetectable():
 
     assert len(rows) == 1
     assert "Unknown" in rows[0].client_tls_versions
+
+
+# ── Certificate subject composition + expiration reporting ──────────────────────
+
+def test_cert_subject_composed_from_real_crypto_cert_shape():
+    vs = _vs("real-shape-vs", "/Common/10.1.1.13:443", [
+        {"name": "real-clientssl", "fullPath": "/Common/real-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/real-clientssl": {
+                "name": "real-clientssl", "fullPath": "/Common/real-clientssl",
+                "certKeyChain": [{"name": "default", "cert": "/Common/my-selfsigned-cert"}],
+            },
+        },
+        cert_index={
+            "/Common/my-selfsigned-cert": {
+                "commonName": "ltm.siteb.f5demo.com",
+                "organization": "F5 Government Solutions llc",
+                "ou": "Lab",
+                "state": "VA",
+                "country": "US",
+                "emailAddress": "b.vinson@f5.com",
+                "subjectAlternativeName": "DNS:www.f5demo.com",
+                "apiRawValues": {"expiration": "Jul  3 15:14:03 2027 GMT"},
+            },
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.cert_subject == (
+        "CN=ltm.siteb.f5demo.com, O=F5 Government Solutions llc, OU=Lab, "
+        "ST=VA, C=US, emailAddress=b.vinson@f5.com"
+    )
+    assert row.cert_san == "DNS:www.f5demo.com"
+    assert row.cert_expiration == "2027-07-03"
+    assert row.cert_days_remaining.lstrip("-").isdigit() or row.cert_days_remaining.isdigit()
+
+
+def test_cert_expiration_shows_expired_label_for_past_dates():
+    past = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%b %d %H:%M:%S %Y GMT")
+    vs = _vs("expired-vs", "/Common/10.1.1.14:443", [
+        {"name": "expired-clientssl", "fullPath": "/Common/expired-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/expired-clientssl": {
+                "name": "expired-clientssl", "fullPath": "/Common/expired-clientssl",
+                "certKeyChain": [{"name": "default", "cert": "/Common/expired-cert"}],
+            },
+        },
+        cert_index={
+            "/Common/expired-cert": {"commonName": "expired.example.com", "apiRawValues": {"expiration": past}},
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert "EXPIRED" in rows[0].cert_days_remaining
+
+
+def test_cert_expiration_unknown_when_no_expiration_field():
+    vs = _vs("noexp-vs", "/Common/10.1.1.15:443", [
+        {"name": "noexp-clientssl", "fullPath": "/Common/noexp-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/noexp-clientssl": {
+                "name": "noexp-clientssl", "fullPath": "/Common/noexp-clientssl",
+                "certKeyChain": [{"name": "default", "cert": "/Common/noexp-cert"}],
+            },
+        },
+        cert_index={"/Common/noexp-cert": {"commonName": "noexp.example.com"}},
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert "Unknown" in rows[0].cert_expiration
+    assert "Unknown" in rows[0].cert_days_remaining

@@ -7,6 +7,17 @@ Field availability varies across TMOS versions; every accessor treats
 missing/renamed fields as "unknown" rather than raising, and callers should
 be prepared for absent data (see README "Known limitations").
 
+Certificate/key metadata is confirmed (via live GET captures against a
+BIG-IP 17.5.1.5 device) to live at `/mgmt/tm/sys/crypto/cert` and
+`/mgmt/tm/sys/crypto/key` — two separate objects, not the single
+`/mgmt/tm/sys/file/ssl-cert` object this tool originally assumed. The cert
+object carries subject/SAN/expiration/issuer fields plus a redundant copy
+of key size/type under `apiRawValues`; the key object is the more
+authoritative source for the private key's own size/type. Both are keyed
+by the same fullPath-as-name convention (e.g. "/Common/my-selfsigned-cert")
+that a profile's certKeyChain `cert`/`key` entries reference directly, with
+no ".crt"/".key" suffix — unlike `sys/file/ssl-cert`, which does use one.
+
 Partition handling: like the sibling f5_aWAF_Policy_Audit tool's
 virtual_server_inventory.py, an unfiltered GET against a `tm/ltm`/`tm/sys`
 collection returns objects across every partition the authenticated
@@ -34,13 +45,30 @@ CLIENT_SSL_PATH = "/mgmt/tm/ltm/profile/client-ssl"
 SERVER_SSL_PATH = "/mgmt/tm/ltm/profile/server-ssl"
 CIPHER_RULE_PATH = "/mgmt/tm/ltm/cipher/rule"
 CIPHER_GROUP_PATH = "/mgmt/tm/ltm/cipher/group"
-SSL_CERT_PATH = "/mgmt/tm/sys/file/ssl-cert"
+CRYPTO_CERT_PATH = "/mgmt/tm/sys/crypto/cert"
+CRYPTO_KEY_PATH = "/mgmt/tm/sys/crypto/key"
 VIRTUAL_PATH = "/mgmt/tm/ltm/virtual"
 PARTITION_PATH = "/mgmt/tm/sys/partition"
 
+_UNKNOWN = "Unknown — not reported by API"
+
 
 def _partition_of(item: Dict) -> str:
-    return str(item.get("partition") or "Common")
+    """
+    Most collections carry an explicit `partition` field, but
+    `sys/crypto/cert`/`sys/crypto/key` objects do not — their `name` and
+    `fullPath` are themselves the full "/Partition/object" path, so the
+    partition has to be parsed out of that instead.
+    """
+    partition = item.get("partition")
+    if partition:
+        return str(partition)
+    full_path = str(item.get("fullPath") or item.get("name") or "").strip()
+    if full_path.startswith("/"):
+        segment = full_path.strip("/").split("/", 1)
+        if segment and segment[0]:
+            return segment[0]
+    return "Common"
 
 
 def _filter_by_partition(items: List[Dict], partition_filter: Optional[Iterable[str]]) -> List[Dict]:
@@ -102,20 +130,30 @@ def discover_cipher_groups(client: BigIPClient, partitions: Optional[Iterable[st
     return groups
 
 
-def discover_ssl_certs(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
+def discover_crypto_certs(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
     """
-    SSL certificate metadata (subject, issuer, expiration, and — on TMOS
-    versions that expose them — keySize/signatureAlgorithm/keyType/SAN).
-
-    This endpoint returns metadata only, not the PEM body: parsing the
-    actual public key for a fully reliable size/algorithm read would
-    require exporting the cert, which this tool intentionally does not do
-    (GET-only guarantee). Where TMOS omits a field the scorer/report marks
-    that finding "unknown" rather than guessing.
+    Certificate metadata: subject fields (commonName/organization/ou/state/
+    country/emailAddress), subjectAlternativeName, issuer, expiration, and
+    key size/type duplicated under `apiRawValues`. Confirmed against a live
+    BIG-IP 17.5.1.5 GET response — this endpoint does not return a
+    signature algorithm field, so signature classification stays "unknown"
+    on real devices until/unless a TMOS version exposes one.
     """
-    certs = _filter_by_partition(client.get_all(SSL_CERT_PATH), partitions)
-    _log.info("Discovered %d SSL certificate object(s).", len(certs))
+    certs = _filter_by_partition(client.get_all(CRYPTO_CERT_PATH), partitions)
+    _log.info("Discovered %d certificate object(s).", len(certs))
     return certs
+
+
+def discover_crypto_keys(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
+    """
+    Private key metadata: keySize, keyType (e.g. "rsa-private"),
+    securityType. The more authoritative source for key size/type than the
+    cert object's `apiRawValues` copy, since a cert's `cert`/`key`
+    certKeyChain references can point at differently-named objects.
+    """
+    keys = _filter_by_partition(client.get_all(CRYPTO_KEY_PATH), partitions)
+    _log.info("Discovered %d key object(s).", len(keys))
+    return keys
 
 
 def discover_virtual_servers(client: BigIPClient, partitions: Optional[Iterable[str]] = None) -> List[Dict]:
@@ -137,25 +175,77 @@ def index_certs_by_path(certs: List[Dict]) -> Dict[str, Dict]:
     return {c.get("fullPath", c.get("name", "")): c for c in certs}
 
 
+def index_keys_by_path(keys: List[Dict]) -> Dict[str, Dict]:
+    """fullPath -> key dict, for O(1) lookup from a profile's certKeyChain."""
+    return {k.get("fullPath", k.get("name", "")): k for k in keys}
+
+
+def _lookup_by_path_with_suffix_fallback(index: Dict[str, Dict], ref: str, suffix: str) -> Optional[Dict]:
+    if not ref:
+        return None
+    candidates = [ref, ref.lstrip("/")]
+    if ref.endswith(suffix):
+        candidates.append(ref[: -len(suffix)])
+    else:
+        candidates.append(ref + suffix)
+    for candidate in candidates:
+        if candidate in index:
+            return index[candidate]
+    return None
+
+
 def lookup_cert(cert_index: Dict[str, Dict], cert_ref: str) -> Optional[Dict]:
     """
     Resolve a certKeyChain entry's `cert` reference (e.g. "/Common/my-cert")
-    against the `sys/file/ssl-cert` index. TMOS is inconsistent across
-    versions/workflows about whether that reference and the ssl-cert
-    object's own fullPath carry a ".crt" suffix, so try both forms rather
-    than assuming one.
+    against the `sys/crypto/cert` index. On a live 17.5.1.5 device this
+    reference matches the cert object's fullPath exactly (no suffix), but
+    the ".crt" form is tried too in case some workflow/version differs.
     """
-    if not cert_ref:
-        return None
-    candidates = [cert_ref, cert_ref.lstrip("/")]
-    if cert_ref.endswith(".crt"):
-        candidates.append(cert_ref[: -len(".crt")])
-    else:
-        candidates.append(cert_ref + ".crt")
-    for candidate in candidates:
-        if candidate in cert_index:
-            return cert_index[candidate]
-    return None
+    return _lookup_by_path_with_suffix_fallback(cert_index, cert_ref, ".crt")
+
+
+def lookup_key(key_index: Dict[str, Dict], key_ref: str) -> Optional[Dict]:
+    """Resolve a certKeyChain entry's `key` reference against the `sys/crypto/key` index."""
+    return _lookup_by_path_with_suffix_fallback(key_index, key_ref, ".key")
+
+
+def compose_cert_subject(cert_obj: Optional[Dict]) -> str:
+    """
+    Build a human-readable Subject DN from a sys/crypto/cert object's
+    discrete fields. This endpoint does not return a single composed
+    "subject" string — it returns commonName/organization/ou/state/
+    country/emailAddress as separate top-level fields — so this composes
+    the conventional "CN=..., O=..., ..." form from whichever of those are
+    present.
+    """
+    if not cert_obj:
+        return _UNKNOWN
+    parts = []
+    for label, key in (("CN", "commonName"), ("O", "organization"), ("OU", "ou"),
+                       ("ST", "state"), ("C", "country"), ("emailAddress", "emailAddress")):
+        value = cert_obj.get(key)
+        if value:
+            parts.append(f"{label}={value}")
+    if parts:
+        return ", ".join(parts)
+    # Fallback for other cert object shapes that do carry a composed subject.
+    return cert_obj.get("subject") or _UNKNOWN
+
+
+def extract_cert_san(cert_obj: Optional[Dict]) -> str:
+    if not cert_obj:
+        return _UNKNOWN
+    san_raw = (
+        cert_obj.get("subjectAlternativeName")
+        or cert_obj.get("sanList")
+        or cert_obj.get("san")
+        or cert_obj.get("alternateNames")
+    )
+    if isinstance(san_raw, list):
+        return ", ".join(str(s) for s in san_raw) if san_raw else "None reported"
+    if isinstance(san_raw, str) and san_raw.strip():
+        return san_raw.strip()
+    return "None reported"
 
 
 def index_cipher_groups_by_path(groups: List[Dict]) -> Dict[str, Dict]:
@@ -225,11 +315,13 @@ class CryptoDiscoveryBundle:
     client_ssl_profiles: List[Dict] = field(default_factory=list)
     server_ssl_profiles: List[Dict] = field(default_factory=list)
     certs: List[Dict] = field(default_factory=list)
+    keys: List[Dict] = field(default_factory=list)
     cipher_groups: List[Dict] = field(default_factory=list)
     virtual_servers: List[Dict] = field(default_factory=list)
     virtual_servers_evaluated: bool = True
 
     cert_index: Dict[str, Dict] = field(default_factory=dict)
+    key_index: Dict[str, Dict] = field(default_factory=dict)
     cipher_group_index: Dict[str, Dict] = field(default_factory=dict)
     client_ssl_index: Dict[str, Dict] = field(default_factory=dict)
     server_ssl_index: Dict[str, Dict] = field(default_factory=dict)
@@ -259,7 +351,8 @@ def discover_all(
 
     client_profiles = discover_client_ssl_profiles(client, partition_filter)
     server_profiles = discover_server_ssl_profiles(client, partition_filter)
-    certs = discover_ssl_certs(client, partition_filter)
+    certs = discover_crypto_certs(client, partition_filter)
+    keys = discover_crypto_keys(client, partition_filter)
     cipher_groups = discover_cipher_groups(client, partition_filter)
     vs_list = discover_virtual_servers(client, partition_filter) if evaluate_virtual_servers else []
 
@@ -282,10 +375,12 @@ def discover_all(
         client_ssl_profiles=client_profiles,
         server_ssl_profiles=server_profiles,
         certs=certs,
+        keys=keys,
         cipher_groups=cipher_groups,
         virtual_servers=vs_list,
         virtual_servers_evaluated=evaluate_virtual_servers,
         cert_index=index_certs_by_path(certs),
+        key_index=index_keys_by_path(keys),
         cipher_group_index=index_cipher_groups_by_path(cipher_groups),
         client_ssl_index=index_profiles_by_path(client_profiles),
         server_ssl_index=index_profiles_by_path(server_profiles),
