@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import crypto_inventory as inv
-from .utils import get_logger
+from .utils import get_logger, tmos_is_unset
 
 _log = get_logger("ssl_endpoint_inventory")
 
@@ -82,11 +82,16 @@ def parse_destination(destination: str) -> tuple:
 # ── Cert / cipher helpers ────────────────────────────────────────────────────────
 
 def _cipher_label(profile: Dict) -> str:
+    """
+    TMOS represents an unset cipherGroup/ciphers field as the literal
+    string "none" (not JSON null/absent) — a plain truthy check on these
+    fields is wrong, since "none" is a non-empty, truthy Python string.
+    """
     cipher_group = profile.get("cipherGroup")
-    if cipher_group:
+    if not tmos_is_unset(cipher_group):
         return f"[Cipher Group] {cipher_group}"
     ciphers = profile.get("ciphers")
-    return ciphers if ciphers else "DEFAULT"
+    return ciphers if not tmos_is_unset(ciphers) else "DEFAULT"
 
 
 def _cert_subject_and_san(cert_obj: Optional[Dict]) -> tuple:
@@ -158,6 +163,13 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                 client_cipher = _cipher_label(profile)
                 chain = profile.get("certKeyChain") or []
                 if not isinstance(chain, list) or not chain:
+                    # Older TMOS versions / simpler configs may only
+                    # populate the profile-level `cert` field rather than
+                    # certKeyChain.
+                    top_level_cert = profile.get("cert")
+                    if not tmos_is_unset(top_level_cert):
+                        chain = [{"name": "default", "cert": top_level_cert}]
+                if not chain:
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
                         profile.get("name", "unknown"), client_cipher,
@@ -167,7 +179,7 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                     continue
                 for entry in chain:
                     cert_ref = str(entry.get("cert", ""))
-                    cert_obj = bundle.cert_index.get(cert_ref) or bundle.cert_index.get(cert_ref.lstrip("/"))
+                    cert_obj = inv.lookup_cert(bundle.cert_index, cert_ref)
                     subject, san = _cert_subject_and_san(cert_obj)
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,

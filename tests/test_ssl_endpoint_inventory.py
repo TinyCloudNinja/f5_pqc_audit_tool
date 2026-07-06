@@ -140,3 +140,66 @@ def test_missing_cert_metadata_reports_unknown_not_blank():
     assert len(rows) == 1
     assert "Unknown" in rows[0].cert_subject
     assert "Unknown" in rows[0].cert_san
+
+
+# ── Regression: real BIG-IP 17.5.1.5 API captures ────────────────────────────────
+#
+# TMOS represents an unset cipherGroup as the literal string "none", which
+# is truthy in Python — this previously showed as "[Cipher Group] none" in
+# the endpoint table instead of falling through to the real ciphers value.
+
+def test_server_ssl_with_none_cipher_group_shows_ciphers_not_literal_none():
+    vs = _vs("app-vs", "/Common/10.1.1.9:443", [
+        {"name": "app-clientssl", "fullPath": "/Common/app-clientssl", "context": "clientside"},
+        {"name": "serverssl", "fullPath": "/Common/serverssl", "context": "serverside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/app-clientssl": {
+                "name": "app-clientssl", "fullPath": "/Common/app-clientssl",
+                "cipherGroup": "/Common/PQC", "ciphers": "none",
+                "certKeyChain": [{"name": "default", "cert": "/Common/my-selfsigned-cert"}],
+            },
+        },
+        server_ssl_index={
+            "/Common/serverssl": {
+                "name": "serverssl", "fullPath": "/Common/serverssl",
+                "cipherGroup": "none", "ciphers": "DEFAULT",
+            },
+        },
+        cert_index={
+            "/Common/my-selfsigned-cert.crt": {"subject": "CN=app.example.com"},
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.client_ssl_ciphers == "[Cipher Group] /Common/PQC"
+    assert row.server_ssl_ciphers == "DEFAULT"  # not "[Cipher Group] none"
+    # Cert reference has no ".crt" suffix; the index entry does — lookup_cert bridges that.
+    assert row.cert_subject == "CN=app.example.com"
+
+
+def test_client_ssl_falls_back_to_top_level_cert_when_no_cert_key_chain():
+    vs = _vs("legacy-vs", "/Common/10.1.1.10:443", [
+        {"name": "legacy-clientssl", "fullPath": "/Common/legacy-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/legacy-clientssl": {
+                "name": "legacy-clientssl", "fullPath": "/Common/legacy-clientssl",
+                "cert": "/Common/legacy-cert", "ciphers": "DEFAULT",
+                # no certKeyChain key at all
+            },
+        },
+        cert_index={"/Common/legacy-cert": {"subject": "CN=legacy.example.com"}},
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert rows[0].cert_subject == "CN=legacy.example.com"

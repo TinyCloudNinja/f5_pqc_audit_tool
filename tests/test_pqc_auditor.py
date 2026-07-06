@@ -1,25 +1,54 @@
+from src.crypto_inventory import lookup_cert
 from src.pqc_auditor import (
     _classify_cert,
     _classify_cipher_string,
     _enabled_legacy_protocols,
+    _parse_tmos_option_set,
     score_ssl_profile,
 )
 
 
 # ── Protocol detection ───────────────────────────────────────────────────────────
+#
+# Real BIG-IP 17.5.1.5 client-ssl/server-ssl GET responses (captured via
+# Postman against a live device) confirmed the field is `tmOptions` — a
+# tmsh-style curly-brace *string*, not a JSON array named `options`. A
+# plain JSON `options` array is still accepted as a fallback for other
+# TMOS versions/endpoints, but tmOptions is the primary, confirmed shape.
 
-def test_legacy_protocols_options_list_all_disabled():
+def test_parse_tmos_option_set_curly_brace_string():
+    assert _parse_tmos_option_set("{ dont-insert-empty-fragments no-sslv3 no-tlsv1 }") == {
+        "dont-insert-empty-fragments", "no-sslv3", "no-tlsv1",
+    }
+
+
+def test_parse_tmos_option_set_list_fallback():
+    assert _parse_tmos_option_set(["no-sslv3", "no-tlsv1"]) == {"no-sslv3", "no-tlsv1"}
+
+
+def test_parse_tmos_option_set_absent_is_none():
+    assert _parse_tmos_option_set(None) is None
+
+
+def test_legacy_protocols_tmoptions_string_all_disabled():
+    profile = {"tmOptions": "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }"}
+    legacy, method = _enabled_legacy_protocols(profile)
+    assert legacy == []
+    assert method == "tmoptions"
+
+
+def test_legacy_protocols_tmoptions_string_sslv3_enabled():
+    profile = {"tmOptions": "{ dont-insert-empty-fragments no-tlsv1 no-tlsv1.1 }"}
+    legacy, method = _enabled_legacy_protocols(profile)
+    assert "ssl3" in legacy
+    assert method == "tmoptions"
+
+
+def test_legacy_protocols_options_list_fallback_all_disabled():
     profile = {"options": ["no-sslv3", "no-tlsv1", "no-tlsv1.1"]}
     legacy, method = _enabled_legacy_protocols(profile)
     assert legacy == []
-    assert method == "options_list"
-
-
-def test_legacy_protocols_options_list_sslv3_enabled():
-    profile = {"options": ["no-tlsv1", "no-tlsv1.1"]}
-    legacy, method = _enabled_legacy_protocols(profile)
-    assert "ssl3" in legacy
-    assert method == "options_list"
+    assert method == "tmoptions"
 
 
 def test_legacy_protocols_explicit_fields():
@@ -146,3 +175,85 @@ def test_pqc_hybrid_profile_reaches_top_band():
     assert result.pqc_hybrid_detected
     assert result.tier == "PQC_READY"
     assert result.score >= 85
+
+
+# ── Regression: real BIG-IP 17.5.1.5 API captures ────────────────────────────────
+#
+# Trimmed to the fields that matter, from live GETs against
+# /mgmt/tm/ltm/profile/client-ssl/~Common~test and
+# /mgmt/tm/ltm/profile/server-ssl/~Common~serverssl. These caught two real
+# bugs: (1) protocol options live under `tmOptions` (a string), not
+# `options` (a list) — every real profile was reporting protocol_detection
+# "unknown" before the fix; (2) TMOS represents an unset cipherGroup/ciphers
+# field as the literal string "none", which is truthy in Python and was
+# being mistaken for an actual cipher group reference.
+
+_REAL_CLIENT_SSL_PROFILE = {
+    "name": "test",
+    "partition": "Common",
+    "fullPath": "/Common/test",
+    "cert": "/Common/my-selfsigned-cert",
+    "key": "/Common/my-selfsigned-cert",
+    "cipherGroup": "/Common/PQC",
+    "ciphers": "none",
+    "tmOptions": "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }",
+    "certKeyChain": [
+        {
+            "name": "my-selfsigned-cert_0",
+            "cert": "/Common/my-selfsigned-cert",
+            "chain": "none",
+            "key": "/Common/my-selfsigned-cert",
+            "usage": "SERVER",
+        },
+    ],
+}
+
+_REAL_SERVER_SSL_PROFILE = {
+    "name": "serverssl",
+    "partition": "Common",
+    "fullPath": "/Common/serverssl",
+    "cert": "none",
+    "key": "none",
+    "cipherGroup": "none",
+    "ciphers": "DEFAULT",
+    "tmOptions": "{ dont-insert-empty-fragments }",
+}
+
+
+def test_real_client_ssl_profile_uses_cipher_group_not_none():
+    # cipherGroup is a real reference ("/Common/PQC") and must be resolved
+    # via the cipher-group index, not misread as the ciphers string.
+    cipher_group_index = {
+        "/Common/PQC": {"allow": [{"name": "/Common/f5-ecc"}]},
+    }
+    cert_index = {
+        "/Common/my-selfsigned-cert": {
+            "signatureAlgorithm": "sha256WithRSAEncryption", "keySize": 2048, "keyType": "rsa",
+        },
+    }
+    result = score_ssl_profile(_REAL_CLIENT_SSL_PROFILE, "client", cert_index, cipher_group_index)
+    assert result.cipher_source == "cipherGroup"
+    # tmOptions has no-sslv3/no-tlsv1/no-tlsv1.1 all present -> no legacy protocols enabled.
+    assert result.legacy_protocols_enabled == []
+    assert result.protocol_detection == "tmoptions"
+
+
+def test_real_server_ssl_profile_none_literals_do_not_look_like_real_values():
+    # cipherGroup="none" and cert="none" must not be treated as configured.
+    result = score_ssl_profile(_REAL_SERVER_SSL_PROFILE, "server", {}, {})
+    assert result.cipher_source == "ciphers_string"
+    assert result.cipher_evaluation == "unknown"  # "DEFAULT" isn't resolvable
+    assert result.cert_findings == []  # cert="none" -> no cert configured, not "unknown cert"
+
+
+def test_real_client_ssl_profile_cert_lookup_with_crt_suffix_variance():
+    # The profile's cert reference has no ".crt" suffix; some TMOS ssl-cert
+    # objects report fullPath *with* the suffix. lookup_cert must bridge that.
+    cert_index = {
+        "/Common/my-selfsigned-cert.crt": {
+            "signatureAlgorithm": "sha256WithRSAEncryption", "keySize": 2048, "keyType": "rsa",
+        },
+    }
+    cert_obj = lookup_cert(cert_index, "/Common/my-selfsigned-cert")
+    assert cert_obj is not None
+    assert cert_obj["keySize"] == 2048

@@ -137,6 +137,27 @@ def index_certs_by_path(certs: List[Dict]) -> Dict[str, Dict]:
     return {c.get("fullPath", c.get("name", "")): c for c in certs}
 
 
+def lookup_cert(cert_index: Dict[str, Dict], cert_ref: str) -> Optional[Dict]:
+    """
+    Resolve a certKeyChain entry's `cert` reference (e.g. "/Common/my-cert")
+    against the `sys/file/ssl-cert` index. TMOS is inconsistent across
+    versions/workflows about whether that reference and the ssl-cert
+    object's own fullPath carry a ".crt" suffix, so try both forms rather
+    than assuming one.
+    """
+    if not cert_ref:
+        return None
+    candidates = [cert_ref, cert_ref.lstrip("/")]
+    if cert_ref.endswith(".crt"):
+        candidates.append(cert_ref[: -len(".crt")])
+    else:
+        candidates.append(cert_ref + ".crt")
+    for candidate in candidates:
+        if candidate in cert_index:
+            return cert_index[candidate]
+    return None
+
+
 def index_cipher_groups_by_path(groups: List[Dict]) -> Dict[str, Dict]:
     return {g.get("fullPath", g.get("name", "")): g for g in groups}
 

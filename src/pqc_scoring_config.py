@@ -35,15 +35,18 @@ from typing import Dict
 # enforcement, and several have known practical breaks (POODLE, BEAST).
 LEGACY_PROTOCOLS: frozenset = frozenset({"ssl3", "sslv3", "tls1", "tlsv1", "tls1_1", "tlsv1_1"})
 
-# TMOS client-ssl/server-ssl profiles express enabled protocols in one of two
-# shapes depending on version:
-#   (a) an `options` string list containing tokens like "no-sslv3",
-#       "no-tlsv1", "no-tlsv1.1" — protocol is DISABLED if its no-* token
-#       is present.
-#   (b) explicit per-version fields (`ssl3`, `tls1`, `tls1_1`, `tls1_2`,
+# TMOS client-ssl/server-ssl profiles express enabled protocols in one of a
+# few shapes depending on version:
+#   (a) `tmOptions` — confirmed against a live BIG-IP 17.5.1.5 GET response
+#       to be a tmsh-style curly-brace *string*, e.g.
+#       "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }" —
+#       not a JSON array. Protocol is DISABLED if its no-* token is present.
+#   (b) `options` — a plain JSON array of the same no-* tokens, reported
+#       for some other TMOS versions/endpoints.
+#   (c) explicit per-version fields (`ssl3`, `tls1`, `tls1_1`, `tls1_2`,
 #       `tls1_3`) each set to "enabled"/"disabled".
-# crypto_inventory intentionally does not normalize this — the scorer reads
-# both shapes defensively (see pqc_auditor._enabled_legacy_protocols).
+# The scorer reads all shapes defensively — see
+# pqc_auditor._enabled_legacy_protocols / _parse_tmos_option_set.
 OPTIONS_DISABLE_TOKENS: Dict = {
     "ssl3": "no-sslv3",
     "tls1": "no-tlsv1",

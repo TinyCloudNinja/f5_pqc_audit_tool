@@ -135,3 +135,13 @@ def sanitize_filename(name: str) -> str:
 
 def iso_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def tmos_is_unset(value) -> bool:
+    """
+    True when a TMOS REST string field is absent/empty/the literal sentinel
+    "none" — TMOS represents an unset optional reference (cert, cipherGroup,
+    chain, etc.) as the *string* "none", not JSON null, so a plain truthy
+    check on these fields is wrong (`"none"` is truthy in Python).
+    """
+    return value is None or str(value).strip().lower() in ("", "none")

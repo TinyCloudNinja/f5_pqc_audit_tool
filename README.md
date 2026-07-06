@@ -110,6 +110,42 @@ For every `client-ssl` and `server-ssl` profile on the device:
 Scoring model, thresholds, and all classification tables live in
 `src/pqc_scoring_config.py` — tune there without touching scorer logic.
 
+## Confirmed against live device output
+
+The field-name/shape assumptions below aren't guesses — they were checked
+against real GET responses from a BIG-IP 17.5.1.5 device
+(`/mgmt/tm/ltm/profile/client-ssl` and `/mgmt/tm/ltm/profile/server-ssl`),
+which caught two real bugs before this was tested against actual devices:
+
+- **Protocol options live under `tmOptions`, not `options`.** It's a
+  tmsh-style curly-brace *string* (`"{ dont-insert-empty-fragments
+  no-sslv3 no-tlsv1 no-tlsv1.1 }"`), not a JSON array. A plain JSON
+  `options` array is still accepted as a fallback for other TMOS
+  versions/endpoints, but every profile on a real 17.5.1.5 device was
+  reporting `protocol_detection: unknown` before this fix — `tmOptions` is
+  the shape that actually matters.
+- **TMOS represents an unset optional reference as the literal string
+  `"none"`**, not JSON `null` — seen on `cert`, `key`, `cipherGroup`,
+  `chain`, `caFile`, and most other optional string fields. A plain
+  truthy check on these fields is wrong in Python (`"none"` is truthy);
+  `utils.tmos_is_unset()` centralizes the correct check and is used
+  everywhere these fields are read (e.g. a server-ssl profile with
+  `cipherGroup: "none"` was previously mislabeled as using a cipher group
+  literally named "none" instead of falling through to its real `ciphers`
+  value).
+- **`certKeyChain` cert references may or may not carry a `.crt` suffix**
+  relative to the matching `sys/file/ssl-cert` object's `fullPath` —
+  `crypto_inventory.lookup_cert()` tries both forms rather than assuming
+  one, and falls back to the profile-level `cert`/`key` fields when
+  `certKeyChain` is absent entirely (older TMOS versions / simpler
+  configs).
+
+These are locked in as regression tests in `tests/test_pqc_auditor.py` and
+`tests/test_ssl_endpoint_inventory.py` using trimmed real payload
+fixtures. If you have `/mgmt/tm/sys/file/ssl-cert` output handy, sharing
+it would let the `.crt`-suffix assumption above be verified directly
+rather than defended against on both sides.
+
 ## Known limitations (read before relying on this for compliance sign-off)
 
 - **Cipher string macros aren't resolved.** TMOS cipher strings like

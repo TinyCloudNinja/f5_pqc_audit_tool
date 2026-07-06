@@ -24,7 +24,7 @@ from .pqc_scoring_config import (
     RECOMMENDED_RSA_KEY_BITS,
     WEAK_SIGNATURE_ALGOS,
 )
-from .utils import get_logger, iso_timestamp
+from .utils import get_logger, iso_timestamp, tmos_is_unset
 
 _log = get_logger("pqc_auditor")
 
@@ -49,7 +49,7 @@ class PQCResult:
 
     protocols_enabled: List[str] = field(default_factory=list)
     legacy_protocols_enabled: List[str] = field(default_factory=list)
-    protocol_detection: str = "unknown"  # "options_list" | "explicit_fields" | "unknown"
+    protocol_detection: str = "unknown"  # "tmoptions" | "explicit_fields" | "unknown"
 
     cipher_source: str = "unknown"     # "cipherGroup" | "ciphers_string" | "unknown"
     cipher_evaluation: str = "unknown"  # "pfs_only" | "mixed" | "non_pfs_only" | "unknown"
@@ -71,25 +71,57 @@ class PQCResult:
 
 # ── Protocol detection ───────────────────────────────────────────────────────────
 
+def _parse_tmos_option_set(raw) -> Optional[set]:
+    """
+    Parse a TMOS "multi-value enumeration" field into a lowercase token set.
+
+    Confirmed against a real BIG-IP 17.5.1.5 client-ssl/server-ssl GET
+    response: this field is named `tmOptions` (not `options`) and its
+    value is a tmsh-style curly-brace string, e.g.
+    '{ dont-insert-empty-fragments no-tlsv1 no-tlsv1.1 }' — not a JSON
+    array. Some other TMOS versions/endpoints have been reported to return
+    a plain JSON array instead (under either `tmOptions` or `options`);
+    both shapes are handled. Returns None (not an empty set) when `raw` is
+    absent, so callers can distinguish "field not present" from "field
+    present but empty".
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return {str(t).strip().lower() for t in raw if str(t).strip()}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        text = text.strip("{}").strip()
+        if not text:
+            return set()
+        return {tok.lower() for tok in text.split()}
+    return None
+
+
 def _enabled_legacy_protocols(profile: Dict) -> tuple:
     """
     Returns (legacy_enabled: list[str], detection_method: str).
 
-    Handles both TMOS config shapes:
-      (a) `options` list of "no-<proto>" disable tokens (protocol is
-          enabled unless its disable token is present)
-      (b) explicit per-protocol "enabled"/"disabled" fields
+    Handles the TMOS config shapes observed in practice:
+      (a) `tmOptions` (string, curly-brace tmsh form) or `options` (JSON
+          array) of "no-<proto>" disable tokens — protocol is enabled
+          unless its disable token is present.
+      (b) explicit per-protocol "enabled"/"disabled" fields (older/other
+          TMOS versions).
     Falls back to "unknown" (empty list, method="unknown") when neither
     shape is present — callers must not treat empty as "confirmed safe".
     """
-    options = profile.get("options")
-    if isinstance(options, list) and options:
-        disabled = {opt.lower() for opt in options if isinstance(opt, str)}
+    disabled = _parse_tmos_option_set(profile.get("tmOptions"))
+    if disabled is None:
+        disabled = _parse_tmos_option_set(profile.get("options"))
+    if disabled is not None:
         legacy_enabled = [
             proto for proto, disable_token in OPTIONS_DISABLE_TOKENS.items()
             if disable_token not in disabled
         ]
-        return legacy_enabled, "options_list"
+        return legacy_enabled, "tmoptions"
 
     explicit_fields = {"ssl3": "ssl3", "tls1": "tls1", "tls1_1": "tls1_1"}
     found_any = any(f in profile for f in explicit_fields.values())
@@ -116,7 +148,7 @@ def _classify_cipher_string(cipher_str: str) -> tuple:
     this tool does not attempt to reimplement TMOS's cipher macro
     expansion.
     """
-    if not cipher_str or cipher_str.strip().upper() in {"DEFAULT", "NATIVE", "COMPAT"}:
+    if tmos_is_unset(cipher_str) or cipher_str.strip().upper() in {"DEFAULT", "NATIVE", "COMPAT"}:
         return "unknown", [], False
 
     suites = [s.strip() for s in cipher_str.split(":") if s.strip()]
@@ -200,13 +232,22 @@ def _classify_cert(ref_name: str, cert_path: str, cert_obj: Optional[Dict]) -> C
 
 
 def _resolve_cert_findings(profile: Dict, cert_index: Dict[str, Dict]) -> List[CertFinding]:
+    from .crypto_inventory import lookup_cert
+
     chain = profile.get("certKeyChain", [])
-    if not isinstance(chain, list):
-        return []
+    if not isinstance(chain, list) or not chain:
+        # Older TMOS versions / simpler configs may only populate the
+        # profile-level `cert` field rather than certKeyChain.
+        top_level_cert = profile.get("cert")
+        if not tmos_is_unset(top_level_cert):
+            chain = [{"name": "default", "cert": top_level_cert}]
+        else:
+            return []
+
     findings = []
     for entry in chain:
         cert_ref = entry.get("cert", "")
-        cert_obj = cert_index.get(cert_ref) or cert_index.get(cert_ref.lstrip("/"))
+        cert_obj = lookup_cert(cert_index, cert_ref)
         findings.append(_classify_cert(entry.get("name", "default"), cert_ref, cert_obj))
     return findings
 
@@ -237,7 +278,7 @@ def score_ssl_profile(
     result.protocol_detection = detection_method
 
     cipher_group_path = profile.get("cipherGroup")
-    if cipher_group_path and cipher_group_path in cipher_group_index:
+    if not tmos_is_unset(cipher_group_path) and cipher_group_path in cipher_group_index:
         result.cipher_source = "cipherGroup"
         evaluation, non_pfs, pqc_hybrid = _classify_cipher_group(
             cipher_group_index[cipher_group_path], cipher_group_index
