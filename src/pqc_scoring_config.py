@@ -72,11 +72,77 @@ ALL_PROTOCOL_TOKENS: Dict = {
 # "AES128-SHA") has no forward secrecy — the single long-term RSA key
 # decrypts every past session once broken, making it the highest-priority
 # harvest-now-decrypt-later exposure.
-FORWARD_SECRET_PREFIXES: tuple = ("ECDHE-", "DHE-", "TLS_AES_", "TLS_CHACHA20_")
+#
+# "TLS13-" is F5's own naming for TLS 1.3 suites (e.g.
+# "TLS13-AES128-GCM-SHA256" — confirmed via F5 KB K000134647), distinct
+# from the OpenSSL-style "TLS_AES_"/"TLS_CHACHA20_" names; both are
+# recognized since either could appear depending on context.
+FORWARD_SECRET_PREFIXES: tuple = ("ECDHE-", "DHE-", "TLS_AES_", "TLS_CHACHA20_", "TLS13-")
 
 # TLS 1.3 cipher suite names (RFC 8446) are already PFS-only by construction
 # (key exchange is negotiated separately via supported_groups); they're
 # included in FORWARD_SECRET_PREFIXES above.
+
+# ── DEFAULT cipher bundle resolution ─────────────────────────────────────────────
+#
+# `ciphers: "DEFAULT"` is a macro whose expansion is version-dependent and
+# can't be evaluated generically — but the concrete suite list for a known
+# version can be looked up instead of giving up with "unknown". Per F5 KB
+# K000134647 ("SSL ciphers used in the default SSL profiles (17.x)",
+# published 2023-05-17, updated 2024-01-24), these are the suites in the
+# default Client/Server SSL profile's DEFAULT cipher list on TMOS 17.x
+# (base list plus the CCM/CCM8 suites added beginning in 17.1.1). The same
+# bundle is treated as applicable to 21.x per direct confirmation — no
+# separate published K-article for 21.x existed when this was added.
+#
+# Note: the TLS13-* suites below are present in tmm's DEFAULT list but are
+# NOT negotiable unless TLS 1.3 is separately enabled — by default it's
+# disabled via the "No TLSv1.3" tmOptions token. Cipher-suite resolution
+# here and protocol-version enablement (pqc_auditor._enabled_protocol_versions)
+# are evaluated independently and combined only in the human-readable report.
+DEFAULT_CIPHER_BUNDLE: tuple = (
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES128-CBC-SHA",
+    "ECDHE-RSA-AES128-SHA256",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES256-CBC-SHA",
+    "ECDHE-RSA-AES256-SHA384",
+    "AES128-GCM-SHA256",
+    "AES128-SHA",
+    "AES128-SHA256",
+    "AES256-GCM-SHA384",
+    "AES256-SHA",
+    "AES256-SHA256",
+    "CAMELLIA128-SHA",
+    "CAMELLIA256-SHA",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES128-SHA",
+    "ECDHE-ECDSA-AES128-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-AES256-SHA",
+    "ECDHE-ECDSA-AES256-SHA384",
+    "DHE-RSA-AES128-GCM-SHA256",
+    "DHE-RSA-AES128-SHA",
+    "DHE-RSA-AES128-SHA256",
+    "DHE-RSA-AES256-GCM-SHA384",
+    "DHE-RSA-AES256-SHA",
+    "DHE-RSA-AES256-SHA256",
+    "DHE-RSA-CAMELLIA128-SHA",
+    "DHE-RSA-CAMELLIA256-SHA",
+    "TLS13-AES128-GCM-SHA256",
+    "TLS13-AES256-GCM-SHA384",
+    # Added beginning in BIG-IP 17.1.1
+    "ECDHE-ECDSA-AES128-CCM",
+    "ECDHE-ECDSA-AES256-CCM",
+    "ECDHE-ECDSA-AES128-CCM8",
+    "ECDHE-ECDSA-AES256-CCM8",
+)
+
+# Major TMOS versions this bundle is confirmed/treated as applicable to.
+# Gates the substitution so it isn't silently misapplied to a device
+# running a version with a genuinely different DEFAULT list (F5 publishes
+# separate K-articles per major version — 14.x/15.x/16.x differ).
+DEFAULT_CIPHER_BUNDLE_VERSIONS: frozenset = frozenset({17, 21})
 
 # Known IANA-registered hybrid post-quantum key-exchange group names as
 # they appear in TLS supported_groups / F5 sslCiphers config on TMOS

@@ -232,6 +232,14 @@ def _profile_detail_html(result: PQCResult, section_id: str) -> str:
     else:
         cipher_line = f"Cipher forward-secrecy: <strong>{len(result.non_pfs_ciphers)} non-forward-secret suite(s)/rule(s)</strong> present"
 
+    if result.cipher_default_bundle_resolved:
+        cipher_line += (
+            f"<div class='muted'>Cipher String \"DEFAULT\" was expanded to the known TMOS "
+            f"{result.tmos_major_version}.x DEFAULT cipher bundle (F5 KB K000134647) for this "
+            f"evaluation — verify against <code>tmm --clientciphers DEFAULT</code> on this "
+            f"device if it's running a hotfix level where that list may have changed.</div>"
+        )
+
     vs_line = ""
     if result.attached_virtual_servers is not None:
         vs_line = (

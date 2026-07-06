@@ -48,6 +48,13 @@ def _profile_section(result: PQCResult) -> str:
         lines.append(
             f"- Cipher forward-secrecy: **{len(result.non_pfs_ciphers)} non-forward-secret suite(s)/rule(s)** present"
         )
+    if result.cipher_default_bundle_resolved:
+        lines.append(
+            f"  - Cipher String \"DEFAULT\" was expanded to the known TMOS {result.tmos_major_version}.x "
+            f"DEFAULT cipher bundle (F5 KB K000134647) for this evaluation — verify against "
+            f"`tmm --clientciphers DEFAULT` on this device if it's running a hotfix level where "
+            f"that list may have changed."
+        )
     lines.append(f"- PQC-hybrid key exchange detected: {'yes' if result.pqc_hybrid_detected else 'no'}")
     lines.append("")
 

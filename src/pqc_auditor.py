@@ -8,6 +8,7 @@ profile's PQC readiness is evaluated against fixed classification rules
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -15,6 +16,8 @@ from typing import Dict, List, Optional
 from .pqc_scoring_config import (
     ALL_PROTOCOL_TOKENS,
     CLASSICAL_SIGNATURE_ALGOS,
+    DEFAULT_CIPHER_BUNDLE,
+    DEFAULT_CIPHER_BUNDLE_VERSIONS,
     EXPIRING_SOON_DAYS,
     FORWARD_SECRET_PREFIXES,
     LEGACY_PROTOCOLS,
@@ -77,6 +80,14 @@ class PQCResult:
     cipher_evaluation: str = "unknown"  # "pfs_only" | "mixed" | "non_pfs_only" | "unknown"
     non_pfs_ciphers: List[str] = field(default_factory=list)
     pqc_hybrid_detected: bool = False
+
+    # Parsed from the profile's own selfLink (?ver=X.Y.Z, present on every
+    # object type seen on a live 17.5.1.5 device) — None if unparseable.
+    tmos_major_version: Optional[int] = None
+    # True when `ciphers: "DEFAULT"` was expanded to the known concrete
+    # suite list (F5 KB K000134647) for evaluation, rather than evaluated
+    # as literally configured — see pqc_scoring_config.DEFAULT_CIPHER_BUNDLE.
+    cipher_default_bundle_resolved: bool = False
 
     cert_findings: List[CertFinding] = field(default_factory=list)
     attached_virtual_servers: Optional[List[str]] = None  # None = not evaluated
@@ -194,25 +205,56 @@ def _enabled_protocol_versions(profile: Dict) -> tuple:
 
 # ── Cipher detection ──────────────────────────────────────────────────────────────
 
-def _classify_cipher_string(cipher_str: str) -> tuple:
+_SELFLINK_VERSION_RE = re.compile(r'[?&]ver=(\d+)\.')
+
+
+def _tmos_major_version(profile: Dict) -> Optional[int]:
+    """
+    TMOS embeds the running version in every object's `selfLink` as a
+    `?ver=X.Y.Z.B` query parameter — confirmed present on client-ssl/
+    server-ssl profiles (and certs, keys, partitions) on a live 17.5.1.5
+    device. Used to gate version-specific behavior (e.g. resolving
+    `ciphers: "DEFAULT"` to its known concrete suite list) without an
+    extra API call. Returns None if selfLink is absent/unparseable.
+    """
+    self_link = str(profile.get("selfLink") or "")
+    match = _SELFLINK_VERSION_RE.search(self_link)
+    return int(match.group(1)) if match else None
+
+
+def _classify_cipher_string(cipher_str: str, tmos_major_version: Optional[int] = None) -> tuple:
     """
     Split an OpenSSL-style ':'-joined cipher string and classify each
     suite as forward-secret or not.
 
     Returns (evaluation, non_pfs_list, pqc_hybrid_detected). Cipher macro
     strings that can't be resolved without TMOS's own cipher-string parser
-    (e.g. "DEFAULT", "!SSLv3:ECDHE+AES-GCM") yield evaluation="unknown" —
-    this tool does not attempt to reimplement TMOS's cipher macro
-    expansion.
+    (e.g. "NATIVE", "COMPAT", "!SSLv3:ECDHE+AES-GCM") yield
+    evaluation="unknown" — this tool does not attempt to reimplement
+    TMOS's cipher macro expansion in general.
+
+    The one exception is "DEFAULT": when `tmos_major_version` is a version
+    this tool has a confirmed concrete cipher list for (see
+    pqc_scoring_config.DEFAULT_CIPHER_BUNDLE_VERSIONS — currently 17.x and
+    21.x, per F5 KB K000134647), "DEFAULT" is expanded to that list and
+    evaluated normally instead of being treated as unresolvable. On any
+    other/unknown version it still yields "unknown" rather than assuming
+    the 17.x/21.x list applies.
     """
-    if tmos_is_unset(cipher_str) or cipher_str.strip().upper() in {"DEFAULT", "NATIVE", "COMPAT"}:
+    if tmos_is_unset(cipher_str):
         return "unknown", [], False
 
-    suites = [s.strip() for s in cipher_str.split(":") if s.strip()]
-    # A cipher string containing macro operators (!, +, @, -) beyond plain
-    # suite names is not reliably parseable without TMOS's resolver.
-    if any(any(ch in s for ch in "!+@") for s in suites):
+    normalized = cipher_str.strip().upper()
+    if normalized == "DEFAULT" and tmos_major_version in DEFAULT_CIPHER_BUNDLE_VERSIONS:
+        suites = list(DEFAULT_CIPHER_BUNDLE)
+    elif normalized in {"DEFAULT", "NATIVE", "COMPAT"}:
         return "unknown", [], False
+    else:
+        suites = [s.strip() for s in cipher_str.split(":") if s.strip()]
+        # A cipher string containing macro operators (!, +, @, -) beyond
+        # plain suite names is not reliably parseable without TMOS's resolver.
+        if any(any(ch in s for ch in "!+@") for s in suites):
+            return "unknown", [], False
 
     # PQC-hybrid key-exchange group tokens (e.g. "x25519_mlkem768") are not
     # cipher suite names — they're ephemeral KEM-based key exchange and are
@@ -415,6 +457,7 @@ def score_ssl_profile(
     result.legacy_protocols_enabled = legacy_enabled
     result.protocol_detection = detection_method
     result.protocols_enabled, _ = _enabled_protocol_versions(profile)
+    result.tmos_major_version = _tmos_major_version(profile)
 
     cipher_group_path = profile.get("cipherGroup")
     result.cipher_group = cipher_group_path if not tmos_is_unset(cipher_group_path) else "—"
@@ -428,7 +471,14 @@ def score_ssl_profile(
         )
     else:
         result.cipher_source = "ciphers_string"
-        evaluation, non_pfs, pqc_hybrid = _classify_cipher_string(profile.get("ciphers", ""))
+        evaluation, non_pfs, pqc_hybrid = _classify_cipher_string(
+            profile.get("ciphers", ""), result.tmos_major_version
+        )
+        result.cipher_default_bundle_resolved = (
+            not tmos_is_unset(ciphers_raw)
+            and str(ciphers_raw).strip().upper() == "DEFAULT"
+            and result.tmos_major_version in DEFAULT_CIPHER_BUNDLE_VERSIONS
+        )
     result.cipher_evaluation = evaluation
     result.non_pfs_ciphers = non_pfs
     result.pqc_hybrid_detected = pqc_hybrid

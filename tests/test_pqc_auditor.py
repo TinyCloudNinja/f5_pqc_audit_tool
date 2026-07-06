@@ -8,6 +8,7 @@ from src.pqc_auditor import (
     _enabled_protocol_versions,
     _parse_tmos_cert_expiration,
     _parse_tmos_option_set,
+    _tmos_major_version,
     score_ssl_profile,
 )
 
@@ -112,7 +113,7 @@ def test_cipher_string_mixed():
     assert non_pfs == ["AES128-SHA"]
 
 
-def test_cipher_string_default_is_unknown():
+def test_cipher_string_default_is_unknown_without_known_version():
     evaluation, non_pfs, hybrid = _classify_cipher_string("DEFAULT")
     assert evaluation == "unknown"
     assert non_pfs == []
@@ -122,6 +123,60 @@ def test_cipher_string_default_is_unknown():
 def test_cipher_string_macro_is_unknown():
     evaluation, _, _ = _classify_cipher_string("!SSLv3:ECDHE+AES-GCM")
     assert evaluation == "unknown"
+
+
+# ── DEFAULT cipher bundle resolution (F5 KB K000134647) ─────────────────────────
+#
+# The DEFAULT bundle mixes forward-secret suites (ECDHE-*, DHE-RSA-*) with
+# non-forward-secret ones (plain RSA-* like AES128-SHA, CAMELLIA*-SHA), so a
+# profile using literal "DEFAULT" on a known TMOS version should classify
+# as "mixed", not "unknown".
+
+def test_cipher_string_default_resolves_on_tmos_17():
+    evaluation, non_pfs, hybrid = _classify_cipher_string("DEFAULT", tmos_major_version=17)
+    assert evaluation == "mixed"
+    assert "AES128-SHA" in non_pfs
+    assert "CAMELLIA128-SHA" in non_pfs
+    assert hybrid is False
+
+
+def test_cipher_string_default_resolves_on_tmos_21():
+    evaluation, non_pfs, hybrid = _classify_cipher_string("DEFAULT", tmos_major_version=21)
+    assert evaluation == "mixed"
+    assert len(non_pfs) > 0
+
+
+def test_cipher_string_default_unresolved_on_unconfirmed_version():
+    # Only versions this tool has a confirmed cipher list for get the
+    # substitution — an older/different major version must not silently
+    # be assumed to share the 17.x/21.x bundle.
+    evaluation, non_pfs, hybrid = _classify_cipher_string("DEFAULT", tmos_major_version=14)
+    assert evaluation == "unknown"
+    assert non_pfs == []
+
+
+def test_cipher_string_default_ecdhe_ecdsa_suites_are_forward_secret():
+    evaluation, non_pfs, _ = _classify_cipher_string("DEFAULT", tmos_major_version=17)
+    non_pfs_set = set(non_pfs)
+    assert "ECDHE-ECDSA-AES128-GCM-SHA256" not in non_pfs_set
+    assert "DHE-RSA-AES128-GCM-SHA256" not in non_pfs_set
+    assert "TLS13-AES128-GCM-SHA256" not in non_pfs_set
+
+
+# ── TMOS version parsing from selfLink ───────────────────────────────────────────
+
+def test_tmos_major_version_parses_selflink():
+    profile = {"selfLink": "https://localhost/mgmt/tm/ltm/profile/client-ssl/~Common~test?ver=17.5.1.5"}
+    assert _tmos_major_version(profile) == 17
+
+
+def test_tmos_major_version_parses_selflink_v21():
+    profile = {"selfLink": "https://localhost/mgmt/tm/ltm/profile/client-ssl/~Common~test?ver=21.0.0.1"}
+    assert _tmos_major_version(profile) == 21
+
+
+def test_tmos_major_version_none_when_absent():
+    assert _tmos_major_version({"name": "no-selflink"}) is None
 
 
 # ── Certificate classification ───────────────────────────────────────────────────
@@ -280,6 +335,19 @@ def test_real_server_ssl_profile_none_literals_do_not_look_like_real_values():
     assert result.cipher_string == "DEFAULT"
     # tmOptions has no no-* tokens at all -> every version reads as enabled.
     assert result.protocols_enabled == ["SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3"]
+
+
+def test_real_server_ssl_profile_default_ciphers_resolve_with_selflink_version():
+    # Same profile, but with the selfLink TMOS actually includes on every
+    # real object ("?ver=17.5.1.5") — DEFAULT should now resolve to a real
+    # (mixed forward-secrecy) evaluation instead of "unknown".
+    profile = dict(_REAL_SERVER_SSL_PROFILE)
+    profile["selfLink"] = "https://localhost/mgmt/tm/ltm/profile/server-ssl/~Common~serverssl?ver=17.5.1.5"
+    result = score_ssl_profile(profile, "server", {}, {})
+    assert result.tmos_major_version == 17
+    assert result.cipher_evaluation == "mixed"
+    assert result.cipher_default_bundle_resolved is True
+    assert len(result.non_pfs_ciphers) > 0
 
 
 def test_real_client_ssl_profile_cert_lookup_with_crt_suffix_variance():

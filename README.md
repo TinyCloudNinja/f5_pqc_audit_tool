@@ -109,7 +109,12 @@ For every `client-ssl` and `server-ssl` profile on the device:
    key exchange (no ECDHE/DHE). This is the primary
    **"harvest now, decrypt later"** exposure: traffic recorded today under
    a non-PFS suite can be decrypted retroactively if the server's
-   long-term RSA key is ever compromised, quantum or otherwise.
+   long-term RSA key is ever compromised, quantum or otherwise. A Cipher
+   String of literal `"DEFAULT"` is expanded to the concrete suite list
+   for TMOS 17.x/21.x (F5 KB K000134647, gated on the device's actual
+   version — see below) instead of being reported as unresolvable; that
+   bundle mixes forward-secret and non-forward-secret suites, so most
+   unmodified `DEFAULT` profiles will correctly evaluate as "mixed".
 3. **PQC-hybrid key exchange** — checks whether a hybrid post-quantum key
    exchange group (e.g. `X25519MLKEM768`) is configured. Low weight today
    since most fleets won't have this yet — tracked as a forward-looking
@@ -186,10 +191,33 @@ real bugs before this was tested against actual devices:
   this tool's "don't fabricate confidence" principle. If your device
   exposes notBefore some other way, that would let a future version
   report true issuance duration rather than only remaining validity.
+- **Partition enumeration lives at `/mgmt/tm/auth/partition`, not
+  `/mgmt/tm/sys/partition`** as originally assumed — confirmed via a live
+  GET response listing `AWS` and `Common` partitions. That object's own
+  `fullPath` is the bare partition name with no leading slash (e.g.
+  `"AWS"`, not `"/AWS"`) — doesn't affect `discover_partitions()` (reads
+  `name`, not `fullPath`) but is worth knowing if this module's partition
+  handling is extended further.
+- **`ciphers: "DEFAULT"` is resolved to a concrete cipher list for TMOS
+  17.x/21.x** (`pqc_scoring_config.DEFAULT_CIPHER_BUNDLE`), sourced from
+  F5 KB K000134647 ("SSL ciphers used in the default SSL profiles
+  (17.x)"). The substitution is gated on the profile's own TMOS version —
+  parsed from the `?ver=X.Y.Z` query parameter every object's `selfLink`
+  carries (confirmed present on client-ssl/server-ssl profiles, certs,
+  keys, and partitions) — so it's never silently applied to a device
+  running a version with a genuinely different DEFAULT list. On any other/
+  undetectable version, `"DEFAULT"` still reports `cipher_evaluation:
+  unknown` rather than assuming the 17.x/21.x bundle applies. When the
+  substitution *is* used, the report says so explicitly (in the
+  per-profile detail view) so a reviewer knows the forward-secrecy finding
+  came from a resolved bundle, not the device's literally-configured
+  suite list — and to re-verify with `tmm --clientciphers DEFAULT` if the
+  device is on a hotfix level where that list has changed.
 
-These are locked in as regression tests in `tests/test_pqc_auditor.py` and
-`tests/test_ssl_endpoint_inventory.py` using trimmed real payload fixtures
-(including the exact cert/key JSON captured from a live device).
+These are locked in as regression tests in `tests/test_pqc_auditor.py`,
+`tests/test_crypto_inventory.py`, and `tests/test_ssl_endpoint_inventory.py`
+using trimmed real payload fixtures (including the exact cert/key/partition
+JSON captured from a live device).
 
 ## Known limitations (read before relying on this for compliance sign-off)
 
