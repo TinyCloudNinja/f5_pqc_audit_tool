@@ -76,9 +76,11 @@ def test_endpoint_row_built_for_client_and_server_ssl():
     assert row.virtual_ip == "10.1.1.5"
     assert row.service_port == "443"
     assert row.client_ssl_profile == "my-clientssl"
-    assert row.client_ssl_ciphers == "ECDHE-RSA-AES128-GCM-SHA256"
+    assert row.client_cipher_string == "ECDHE-RSA-AES128-GCM-SHA256"
+    assert row.client_cipher_group == "—"
     assert row.server_ssl_profiles == "my-serverssl"
-    assert row.server_ssl_ciphers == "DEFAULT"
+    assert row.server_cipher_strings == "DEFAULT"
+    assert row.server_cipher_groups == "—"
     assert row.cert_subject == "CN=example.com"
     assert "www.example.com" in row.cert_san
 
@@ -177,8 +179,10 @@ def test_server_ssl_with_none_cipher_group_shows_ciphers_not_literal_none():
 
     assert len(rows) == 1
     row = rows[0]
-    assert row.client_ssl_ciphers == "[Cipher Group] /Common/PQC"
-    assert row.server_ssl_ciphers == "DEFAULT"  # not "[Cipher Group] none"
+    assert row.client_cipher_group == "/Common/PQC"
+    assert row.client_cipher_string == "—"
+    assert row.server_cipher_groups == "—"  # not the literal "none"
+    assert row.server_cipher_strings == "DEFAULT"
     # Cert reference has no ".crt" suffix; the index entry does — lookup_cert bridges that.
     assert row.cert_subject == "CN=app.example.com"
 
@@ -203,3 +207,53 @@ def test_client_ssl_falls_back_to_top_level_cert_when_no_cert_key_chain():
 
     assert len(rows) == 1
     assert rows[0].cert_subject == "CN=legacy.example.com"
+
+
+# ── TLS version reporting ────────────────────────────────────────────────────────
+
+def test_endpoint_row_reports_enabled_tls_versions_for_both_sides():
+    vs = _vs("versions-vs", "/Common/10.1.1.11:443", [
+        {"name": "hardened-clientssl", "fullPath": "/Common/hardened-clientssl", "context": "clientside"},
+        {"name": "loose-serverssl", "fullPath": "/Common/loose-serverssl", "context": "serverside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/hardened-clientssl": {
+                "name": "hardened-clientssl", "fullPath": "/Common/hardened-clientssl",
+                "tmOptions": "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }",
+                "ciphers": "DEFAULT",
+            },
+        },
+        server_ssl_index={
+            "/Common/loose-serverssl": {
+                "name": "loose-serverssl", "fullPath": "/Common/loose-serverssl",
+                "tmOptions": "{ dont-insert-empty-fragments }",  # nothing disabled
+                "ciphers": "DEFAULT",
+            },
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.client_tls_versions == "TLSv1.2, TLSv1.3"
+    assert row.server_tls_versions == "SSLv3, TLSv1.0, TLSv1.1, TLSv1.2, TLSv1.3"
+
+
+def test_endpoint_row_tls_versions_unknown_when_undetectable():
+    vs = _vs("unknown-tls-vs", "/Common/10.1.1.12:443", [
+        {"name": "opaque-clientssl", "fullPath": "/Common/opaque-clientssl", "context": "clientside"},
+    ])
+    bundle = CryptoDiscoveryBundle(
+        virtual_servers=[vs],
+        client_ssl_index={
+            "/Common/opaque-clientssl": {"name": "opaque-clientssl", "fullPath": "/Common/opaque-clientssl"},
+        },
+    )
+
+    rows = build_ssl_endpoint_rows(bundle)
+
+    assert len(rows) == 1
+    assert "Unknown" in rows[0].client_tls_versions

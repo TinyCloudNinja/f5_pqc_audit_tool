@@ -52,8 +52,8 @@ def _tier_css_class(tier_name: str) -> str:
 
 _ENDPOINT_HEADERS = [
     "Virtual Server", "Partition", "Virtual IP", "Port",
-    "Client SSL Profile", "Client SSL Cipher String",
-    "Server SSL Profile(s)", "Server SSL Cipher String(s)",
+    "Client SSL Profile", "Client TLS Versions", "Client Cipher String", "Client Cipher Group",
+    "Server SSL Profile(s)", "Server TLS Versions", "Server Cipher String(s)", "Server Cipher Group(s)",
     "Cert Ref", "Certificate Subject", "Certificate SAN",
 ]
 
@@ -72,8 +72,8 @@ def _build_endpoint_table(rows: List[SSLEndpointRow]) -> str:
     for r in rows:
         cells = [
             r.vs_name, r.vs_partition, r.virtual_ip, r.service_port,
-            r.client_ssl_profile, r.client_ssl_ciphers,
-            r.server_ssl_profiles, r.server_ssl_ciphers,
+            r.client_ssl_profile, r.client_tls_versions, r.client_cipher_string, r.client_cipher_group,
+            r.server_ssl_profiles, r.server_tls_versions, r.server_cipher_strings, r.server_cipher_groups,
             r.cert_ref, r.cert_subject, r.cert_san,
         ]
         tds = "".join(f"<td>{_esc(c)}</td>" for c in cells)
@@ -202,11 +202,21 @@ def _profile_detail_html(result: PQCResult, section_id: str) -> str:
         triggers_html = f"<p><strong>Hard triggers:</strong></p><ul>{items}</ul>"
 
     if result.protocol_detection == "unknown":
-        protocol_line = "Protocol versions: <em>could not be determined from the API response for this TMOS version</em>"
+        versions_line = "Enabled TLS/SSL versions: <em>could not be determined from the API response for this TMOS version</em>"
+    else:
+        versions_line = f"Enabled TLS/SSL versions: <strong>{_esc(', '.join(result.protocols_enabled) or 'none')}</strong>"
+
+    if result.protocol_detection == "unknown":
+        protocol_line = "Legacy protocol check: <em>could not be determined from the API response for this TMOS version</em>"
     elif result.legacy_protocols_enabled:
         protocol_line = f"Legacy protocols enabled: <strong>{_esc(', '.join(result.legacy_protocols_enabled))}</strong>"
     else:
         protocol_line = "No legacy protocol versions (SSLv3/TLS1.0/TLS1.1) enabled"
+
+    cipher_config_line = (
+        f"<div>Cipher String: <code>{_esc(result.cipher_string)}</code></div>"
+        f"<div>Cipher Group: <code>{_esc(result.cipher_group)}</code></div>"
+    )
 
     if result.cipher_evaluation == "unknown":
         cipher_line = "Cipher forward-secrecy: <em>not automatically resolvable (macro/DEFAULT cipher string or unresolved cipher group — verify manually)</em>"
@@ -234,7 +244,9 @@ def _profile_detail_html(result: PQCResult, section_id: str) -> str:
         "</tbody></table></div>"
         f"{triggers_html}"
         f"<div class='sec-h3'>Protocol / cipher summary</div>"
-        f"<div>{protocol_line}</div><div>{cipher_line}</div>{vs_line}"
+        f"<div>{versions_line}</div><div>{protocol_line}</div>"
+        f"{cipher_config_line}"
+        f"<div>{cipher_line}</div>{vs_line}"
         "<div class='sec-h3'>Certificate chain</div>"
         f"{_cert_findings_table(result)}"
         "<div class='sec-h3'>Findings</div>"

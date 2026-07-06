@@ -3,6 +3,7 @@ from src.pqc_auditor import (
     _classify_cert,
     _classify_cipher_string,
     _enabled_legacy_protocols,
+    _enabled_protocol_versions,
     _parse_tmos_option_set,
     score_ssl_profile,
 )
@@ -61,6 +62,27 @@ def test_legacy_protocols_explicit_fields():
 def test_legacy_protocols_unknown_when_neither_shape_present():
     legacy, method = _enabled_legacy_protocols({"name": "no-protocol-info"})
     assert legacy == []
+    assert method == "unknown"
+
+
+# ── Positive TLS version listing (all 5 versions, not just legacy 3) ────────────
+
+def test_enabled_protocol_versions_reports_only_modern_versions():
+    profile = {"tmOptions": "{ dont-insert-empty-fragments no-sslv3 no-tlsv1 no-tlsv1.1 }"}
+    enabled, method = _enabled_protocol_versions(profile)
+    assert enabled == ["TLSv1.2", "TLSv1.3"]
+    assert method == "tmoptions"
+
+
+def test_enabled_protocol_versions_all_disabled_tokens_present():
+    profile = {"tmOptions": "{ no-sslv3 no-tlsv1 no-tlsv1.1 no-tlsv1.2 no-tlsv1.3 }"}
+    enabled, method = _enabled_protocol_versions(profile)
+    assert enabled == []
+
+
+def test_enabled_protocol_versions_unknown_when_undetectable():
+    enabled, method = _enabled_protocol_versions({"name": "no-protocol-info"})
+    assert enabled == []
     assert method == "unknown"
 
 
@@ -236,6 +258,11 @@ def test_real_client_ssl_profile_uses_cipher_group_not_none():
     # tmOptions has no-sslv3/no-tlsv1/no-tlsv1.1 all present -> no legacy protocols enabled.
     assert result.legacy_protocols_enabled == []
     assert result.protocol_detection == "tmoptions"
+    assert result.protocols_enabled == ["TLSv1.2", "TLSv1.3"]
+    # Both raw settings are reported regardless of which one is "active" —
+    # cipherGroup is real, ciphers reads "none" (cipherGroup governs).
+    assert result.cipher_group == "/Common/PQC"
+    assert result.cipher_string == "—"
 
 
 def test_real_server_ssl_profile_none_literals_do_not_look_like_real_values():
@@ -244,6 +271,12 @@ def test_real_server_ssl_profile_none_literals_do_not_look_like_real_values():
     assert result.cipher_source == "ciphers_string"
     assert result.cipher_evaluation == "unknown"  # "DEFAULT" isn't resolvable
     assert result.cert_findings == []  # cert="none" -> no cert configured, not "unknown cert"
+    # Both raw settings reported: cipherGroup reads "none" (not configured),
+    # ciphers is a real value ("DEFAULT").
+    assert result.cipher_group == "—"
+    assert result.cipher_string == "DEFAULT"
+    # tmOptions has no no-* tokens at all -> every version reads as enabled.
+    assert result.protocols_enabled == ["SSLv3", "TLSv1.0", "TLSv1.1", "TLSv1.2", "TLSv1.3"]
 
 
 def test_real_client_ssl_profile_cert_lookup_with_crt_suffix_variance():

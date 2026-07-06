@@ -28,13 +28,18 @@ def _profile_section(result: PQCResult) -> str:
     lines.append("**Protocol / cipher summary**")
     lines.append("")
     if result.protocol_detection == "unknown":
-        lines.append("- Protocol versions: *could not be determined from the API response for this TMOS version*")
-    elif result.legacy_protocols_enabled:
-        lines.append(f"- Legacy protocols enabled: {', '.join(result.legacy_protocols_enabled)}")
+        lines.append("- Enabled TLS/SSL versions: *could not be determined from the API response for this TMOS version*")
+        lines.append("- Legacy protocol check: *could not be determined from the API response for this TMOS version*")
     else:
-        lines.append("- No legacy protocol versions (SSLv3/TLS1.0/TLS1.1) enabled")
+        lines.append(f"- Enabled TLS/SSL versions: {', '.join(result.protocols_enabled) or 'none'}")
+        if result.legacy_protocols_enabled:
+            lines.append(f"- Legacy protocols enabled: {', '.join(result.legacy_protocols_enabled)}")
+        else:
+            lines.append("- No legacy protocol versions (SSLv3/TLS1.0/TLS1.1) enabled")
 
-    lines.append(f"- Cipher source: `{result.cipher_source}`")
+    lines.append(f"- Cipher String: `{result.cipher_string}`")
+    lines.append(f"- Cipher Group: `{result.cipher_group}`")
+    lines.append(f"- Cipher source (active): `{result.cipher_source}`")
     if result.cipher_evaluation == "unknown":
         lines.append("- Cipher forward-secrecy: *not automatically resolvable (macro/DEFAULT cipher string or unresolved cipher group — verify manually)*")
     elif result.cipher_evaluation == "pfs_only":
@@ -103,15 +108,17 @@ def _endpoint_inventory_table(rows: List[SSLEndpointRow]) -> str:
         return "_No virtual servers with a client-ssl or server-ssl profile attached were found._"
     lines = [
         "| Virtual Server | Partition | Virtual IP | Port | Client SSL Profile | "
-        "Client SSL Cipher String | Server SSL Profile(s) | Server SSL Cipher String(s) | "
+        "Client TLS Versions | Client Cipher String | Client Cipher Group | "
+        "Server SSL Profile(s) | Server TLS Versions | Server Cipher String(s) | Server Cipher Group(s) | "
         "Cert Ref | Certificate Subject | Certificate SAN |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
             f"| {r.vs_name} | {r.vs_partition} | {r.virtual_ip} | {r.service_port} | "
-            f"{r.client_ssl_profile} | `{r.client_ssl_ciphers}` | {r.server_ssl_profiles} | "
-            f"`{r.server_ssl_ciphers}` | {r.cert_ref} | {r.cert_subject} | {r.cert_san} |"
+            f"{r.client_ssl_profile} | {r.client_tls_versions} | `{r.client_cipher_string}` | `{r.client_cipher_group}` | "
+            f"{r.server_ssl_profiles} | {r.server_tls_versions} | `{r.server_cipher_strings}` | `{r.server_cipher_groups}` | "
+            f"{r.cert_ref} | {r.cert_subject} | {r.cert_san} |"
         )
     return "\n".join(lines)
 

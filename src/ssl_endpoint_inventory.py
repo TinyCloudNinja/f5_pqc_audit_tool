@@ -8,6 +8,12 @@ profiles (re-encryption to different backend pools). This module expands
 that into one row per (virtual server, client-ssl profile, certificate)
 combination so every cert actually served by an endpoint gets its own
 line, rather than collapsing a multi-cert VS into a single ambiguous row.
+
+Cipher configuration (Cipher String vs. Cipher Group) and enabled TLS/SSL
+versions are reported for both the client-ssl and server-ssl side of each
+row — TMOS lets Cipher String and Cipher Group be configured independently
+(whichever is actually set governs; the other reads "none"), so both raw
+settings are shown rather than only whichever one is "active".
 """
 from __future__ import annotations
 
@@ -15,6 +21,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from . import crypto_inventory as inv
+from .pqc_auditor import _enabled_protocol_versions
 from .utils import get_logger, tmos_is_unset
 
 _log = get_logger("ssl_endpoint_inventory")
@@ -29,10 +36,17 @@ class SSLEndpointRow:
     vs_full_path: str
     virtual_ip: str
     service_port: str
+
     client_ssl_profile: str
-    client_ssl_ciphers: str
+    client_tls_versions: str
+    client_cipher_string: str
+    client_cipher_group: str
+
     server_ssl_profiles: str
-    server_ssl_ciphers: str
+    server_tls_versions: str
+    server_cipher_strings: str
+    server_cipher_groups: str
+
     cert_ref: str
     cert_subject: str
     cert_san: str
@@ -79,19 +93,26 @@ def parse_destination(destination: str) -> tuple:
     return ip_part or "unknown", port_part or "unknown"
 
 
-# ── Cert / cipher helpers ────────────────────────────────────────────────────────
+# ── Cert / cipher / protocol helpers ─────────────────────────────────────────────
 
-def _cipher_label(profile: Dict) -> str:
-    """
-    TMOS represents an unset cipherGroup/ciphers field as the literal
-    string "none" (not JSON null/absent) — a plain truthy check on these
-    fields is wrong, since "none" is a non-empty, truthy Python string.
-    """
-    cipher_group = profile.get("cipherGroup")
-    if not tmos_is_unset(cipher_group):
-        return f"[Cipher Group] {cipher_group}"
-    ciphers = profile.get("ciphers")
-    return ciphers if not tmos_is_unset(ciphers) else "DEFAULT"
+def _display(value) -> str:
+    """TMOS reports an unset optional field as the literal string "none"."""
+    return value if not tmos_is_unset(value) else "—"
+
+
+def _cipher_string_display(profile: Dict) -> str:
+    return _display(profile.get("ciphers"))
+
+
+def _cipher_group_display(profile: Dict) -> str:
+    return _display(profile.get("cipherGroup"))
+
+
+def _tls_versions_display(profile: Dict) -> str:
+    enabled, method = _enabled_protocol_versions(profile)
+    if method == "unknown":
+        return "Unknown — not reported by API"
+    return ", ".join(enabled) if enabled else "None enabled"
 
 
 def _cert_subject_and_san(cert_obj: Optional[Dict]) -> tuple:
@@ -156,11 +177,16 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
 
         virtual_ip, port = parse_destination(vs.get("destination", ""))
         server_names = "; ".join(p.get("name", "unknown") for p in matched_server) or "—"
-        server_ciphers = "; ".join(_cipher_label(p) for p in matched_server) or "—"
+        server_tls_versions = "; ".join(_tls_versions_display(p) for p in matched_server) or "—"
+        server_cipher_strings = "; ".join(_cipher_string_display(p) for p in matched_server) or "—"
+        server_cipher_groups = "; ".join(_cipher_group_display(p) for p in matched_server) or "—"
 
         if matched_client:
             for profile in matched_client:
-                client_cipher = _cipher_label(profile)
+                client_tls_versions = _tls_versions_display(profile)
+                client_cipher_string = _cipher_string_display(profile)
+                client_cipher_group = _cipher_group_display(profile)
+
                 chain = profile.get("certKeyChain") or []
                 if not isinstance(chain, list) or not chain:
                     # Older TMOS versions / simpler configs may only
@@ -172,8 +198,9 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                 if not chain:
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
-                        profile.get("name", "unknown"), client_cipher,
-                        server_names, server_ciphers,
+                        profile.get("name", "unknown"), client_tls_versions,
+                        client_cipher_string, client_cipher_group,
+                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
                         "—", "No certificate configured", "No certificate configured",
                     ))
                     continue
@@ -183,8 +210,9 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
                     subject, san = _cert_subject_and_san(cert_obj)
                     rows.append(SSLEndpointRow(
                         vs_name, vs_partition, vs_full, virtual_ip, port,
-                        profile.get("name", "unknown"), client_cipher,
-                        server_names, server_ciphers,
+                        profile.get("name", "unknown"), client_tls_versions,
+                        client_cipher_string, client_cipher_group,
+                        server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
                         entry.get("name", "default"), subject, san,
                     ))
         else:
@@ -192,7 +220,8 @@ def build_ssl_endpoint_rows(bundle: "inv.CryptoDiscoveryBundle") -> List[SSLEndp
             # (e.g. an internal re-encryption-only path). Uncommon but valid.
             rows.append(SSLEndpointRow(
                 vs_name, vs_partition, vs_full, virtual_ip, port,
-                "—", "—", server_names, server_ciphers,
+                "—", "—", "—", "—",
+                server_names, server_tls_versions, server_cipher_strings, server_cipher_groups,
                 "—", "—", "—",
             ))
 

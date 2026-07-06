@@ -53,6 +53,18 @@ OPTIONS_DISABLE_TOKENS: Dict = {
     "tls1_1": "no-tlsv1.1",
 }
 
+# Full protocol version -> (disable token, human label) map, covering all
+# five versions rather than just the legacy three above. Used for the
+# executive-facing "enabled TLS/SSL versions" report (a positive listing —
+# e.g. "TLSv1.2, TLSv1.3" — not just a legacy/not-legacy flag).
+ALL_PROTOCOL_TOKENS: Dict = {
+    "ssl3":   ("no-sslv3",   "SSLv3"),
+    "tls1":   ("no-tlsv1",   "TLSv1.0"),
+    "tls1_1": ("no-tlsv1.1", "TLSv1.1"),
+    "tls1_2": ("no-tlsv1.2", "TLSv1.2"),
+    "tls1_3": ("no-tlsv1.3", "TLSv1.3"),
+}
+
 # ── Cipher key-exchange classification ──────────────────────────────────────────
 # OpenSSL-style cipher suite name prefixes. A suite is forward-secret if it
 # negotiates an ephemeral key (ECDHE/DHE); static RSA key exchange

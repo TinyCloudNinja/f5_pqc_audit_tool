@@ -35,9 +35,23 @@ A single BIG-IP virtual server can carry **multiple client-ssl profiles**
 profiles** (re-encryption to different backend pools); the table expands
 that into one row per (virtual server, client-ssl profile, certificate)
 combination rather than collapsing a multi-cert VS into one ambiguous row.
-Columns: Virtual Server, Partition, Virtual IP, Port, Client SSL Profile +
-Cipher String, Server SSL Profile(s) + Cipher String(s), Cert Ref,
-Certificate Subject, Certificate SAN.
+Columns: Virtual Server, Partition, Virtual IP, Port, Client SSL Profile,
+Client TLS Versions, Client Cipher String, Client Cipher Group, Server SSL
+Profile(s), Server TLS Versions, Server Cipher String(s), Server Cipher
+Group(s), Cert Ref, Certificate Subject, Certificate SAN.
+
+**Cipher String and Cipher Group are reported separately, for both
+client-ssl and server-ssl**, rather than only whichever one is "active".
+TMOS treats them as mutually exclusive in effect (whichever is actually
+configured governs; the unused one reads the literal string `"none"`),
+but an audit should show both raw settings so a reviewer can see, e.g.,
+that a profile relies on a custom Cipher Group named `/Common/PQC` while
+its Cipher String is unset — not just a single resolved value.
+
+**Enabled TLS/SSL versions are reported as a positive list** (e.g.
+`TLSv1.2, TLSv1.3`) for both sides of the connection, not just a
+legacy-protocol yes/no flag — useful for spotting e.g. a server-ssl
+profile that has never had its protocol versions restricted at all.
 
 Every row has a **Copy row** button, and the table toolbar has a
 **Copy table** button — both copy tab-separated values to the clipboard,

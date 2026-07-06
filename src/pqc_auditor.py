@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from .pqc_scoring_config import (
+    ALL_PROTOCOL_TOKENS,
     CLASSICAL_SIGNATURE_ALGOS,
     FORWARD_SECRET_PREFIXES,
     LEGACY_PROTOCOLS,
@@ -47,11 +48,18 @@ class PQCResult:
     profile_type: str                  # "client" | "server"
     timestamp: str = field(default_factory=iso_timestamp)
 
-    protocols_enabled: List[str] = field(default_factory=list)
+    protocols_enabled: List[str] = field(default_factory=list)  # positive list, e.g. ["TLSv1.2", "TLSv1.3"]
     legacy_protocols_enabled: List[str] = field(default_factory=list)
     protocol_detection: str = "unknown"  # "tmoptions" | "explicit_fields" | "unknown"
 
-    cipher_source: str = "unknown"     # "cipherGroup" | "ciphers_string" | "unknown"
+    # Raw config values, reported regardless of which one is "active" for
+    # scoring — TMOS cipherGroup and ciphers are mutually exclusive in
+    # effect (whichever is set governs; the other reads "none"), but an
+    # audit should show both settings as configured, not just the winner.
+    cipher_group: str = "—"      # raw cipherGroup path, or "—" if not configured
+    cipher_string: str = "—"     # raw ciphers value, or "—" if not configured
+
+    cipher_source: str = "unknown"     # "cipherGroup" | "ciphers_string" | "unknown" — which one is active
     cipher_evaluation: str = "unknown"  # "pfs_only" | "mixed" | "non_pfs_only" | "unknown"
     non_pfs_ciphers: List[str] = field(default_factory=list)
     pqc_hybrid_detected: bool = False
@@ -100,39 +108,74 @@ def _parse_tmos_option_set(raw) -> Optional[set]:
     return None
 
 
-def _enabled_legacy_protocols(profile: Dict) -> tuple:
+def _protocol_status_map(profile: Dict) -> tuple:
     """
-    Returns (legacy_enabled: list[str], detection_method: str).
+    Returns (status, detection_method) where status is a
+    Dict["ssl3"|"tls1"|"tls1_1"|"tls1_2"|"tls1_3", bool] (True = enabled)
+    or None if detection failed entirely (method="unknown" in that case).
 
     Handles the TMOS config shapes observed in practice:
-      (a) `tmOptions` (string, curly-brace tmsh form) or `options` (JSON
-          array) of "no-<proto>" disable tokens — protocol is enabled
-          unless its disable token is present.
+      (a) `tmOptions` (string, curly-brace tmsh form — confirmed against a
+          live BIG-IP 17.5.1.5 GET response) or `options` (JSON array) of
+          "no-<proto>" disable tokens — protocol is enabled unless its
+          disable token is present.
       (b) explicit per-protocol "enabled"/"disabled" fields (older/other
           TMOS versions).
-    Falls back to "unknown" (empty list, method="unknown") when neither
-    shape is present — callers must not treat empty as "confirmed safe".
+    Shared by _enabled_legacy_protocols (hard-trigger check, legacy 3
+    only) and _enabled_protocol_versions (full positive listing, all 5).
     """
     disabled = _parse_tmos_option_set(profile.get("tmOptions"))
     if disabled is None:
         disabled = _parse_tmos_option_set(profile.get("options"))
     if disabled is not None:
-        legacy_enabled = [
-            proto for proto, disable_token in OPTIONS_DISABLE_TOKENS.items()
-            if disable_token not in disabled
-        ]
-        return legacy_enabled, "tmoptions"
+        status = {
+            proto: disable_token not in disabled
+            for proto, (disable_token, _label) in ALL_PROTOCOL_TOKENS.items()
+        }
+        return status, "tmoptions"
 
-    explicit_fields = {"ssl3": "ssl3", "tls1": "tls1", "tls1_1": "tls1_1"}
-    found_any = any(f in profile for f in explicit_fields.values())
-    if found_any:
-        legacy_enabled = [
-            proto for proto, field_name in explicit_fields.items()
-            if str(profile.get(field_name, "disabled")).lower() == "enabled"
-        ]
-        return legacy_enabled, "explicit_fields"
+    explicit_present = any(proto in profile for proto in ALL_PROTOCOL_TOKENS)
+    if explicit_present:
+        status = {
+            proto: str(profile.get(proto, "disabled")).lower() == "enabled"
+            for proto in ALL_PROTOCOL_TOKENS
+        }
+        return status, "explicit_fields"
 
-    return [], "unknown"
+    return None, "unknown"
+
+
+def _enabled_legacy_protocols(profile: Dict) -> tuple:
+    """
+    Returns (legacy_enabled: list[str], detection_method: str) — proto
+    keys ("ssl3"/"tls1"/"tls1_1") currently enabled, for the
+    LEGACY_PROTOCOL_ENABLED hard trigger. Falls back to "unknown" (empty
+    list) when detection fails — callers must not treat empty as
+    "confirmed safe".
+    """
+    status, method = _protocol_status_map(profile)
+    if status is None:
+        return [], "unknown"
+    legacy_enabled = [proto for proto in OPTIONS_DISABLE_TOKENS if status.get(proto)]
+    return legacy_enabled, method
+
+
+def _enabled_protocol_versions(profile: Dict) -> tuple:
+    """
+    Returns (enabled_labels: list[str], detection_method: str) — the full
+    positive listing of enabled TLS/SSL versions in human-readable form,
+    e.g. ["TLSv1.2", "TLSv1.3"], covering all five versions (not just the
+    legacy three). Falls back to "unknown" (empty list) when detection
+    fails.
+    """
+    status, method = _protocol_status_map(profile)
+    if status is None:
+        return [], "unknown"
+    enabled_labels = [
+        label for proto, (_token, label) in ALL_PROTOCOL_TOKENS.items()
+        if status.get(proto)
+    ]
+    return enabled_labels, method
 
 
 # ── Cipher detection ──────────────────────────────────────────────────────────────
@@ -276,8 +319,13 @@ def score_ssl_profile(
     legacy_enabled, detection_method = _enabled_legacy_protocols(profile)
     result.legacy_protocols_enabled = legacy_enabled
     result.protocol_detection = detection_method
+    result.protocols_enabled, _ = _enabled_protocol_versions(profile)
 
     cipher_group_path = profile.get("cipherGroup")
+    result.cipher_group = cipher_group_path if not tmos_is_unset(cipher_group_path) else "—"
+    ciphers_raw = profile.get("ciphers")
+    result.cipher_string = ciphers_raw if not tmos_is_unset(ciphers_raw) else "—"
+
     if not tmos_is_unset(cipher_group_path) and cipher_group_path in cipher_group_index:
         result.cipher_source = "cipherGroup"
         evaluation, non_pfs, pqc_hybrid = _classify_cipher_group(
