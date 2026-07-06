@@ -718,11 +718,28 @@ def _compute_score(result: PQCResult, green_threshold: float) -> None:
 
     unknown_certs = [c for c in result.cert_findings if c.classification == "unknown" and c.cert_path]
     if unknown_certs:
-        _add(
-            "cert_metadata_unknown",
-            float(cats["cert_metadata_unknown"]["flat"]),
-            f"{len(unknown_certs)} certificate(s) had no keySize/signatureAlgorithm reported by the API.",
-        )
+        # `classification` is driven solely by signature-algorithm
+        # resolvability, but key_bits is tracked independently (it comes
+        # from the dedicated sys/crypto/key object and is present on every
+        # confirmed live capture even when signature algorithm never is) —
+        # a single "keySize/signatureAlgorithm" message would wrongly imply
+        # key size is also uncertain for certs where it's actually known
+        # and already being scored (see rsa_key_below_recommended above).
+        missing_both = [c for c in unknown_certs if c.key_bits is None]
+        sig_only = [c for c in unknown_certs if c.key_bits is not None]
+        if sig_only and not missing_both:
+            desc = (
+                f"{len(sig_only)} certificate(s) had no signature algorithm reported by the API "
+                f"(key size was reported separately and evaluated above)."
+            )
+        elif missing_both and not sig_only:
+            desc = f"{len(missing_both)} certificate(s) had neither key size nor signature algorithm reported by the API."
+        else:
+            desc = (
+                f"{len(sig_only)} certificate(s) had no signature algorithm reported (key size was available); "
+                f"{len(missing_both)} certificate(s) had neither key size nor signature algorithm reported."
+            )
+        _add("cert_metadata_unknown", float(cats["cert_metadata_unknown"]["flat"]), desc)
 
     expiring_soon_certs = [c for c in result.cert_findings if c.expiry_status == "expiring_soon"]
     if expiring_soon_certs:

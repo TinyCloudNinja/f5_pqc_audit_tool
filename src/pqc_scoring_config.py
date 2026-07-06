@@ -439,14 +439,15 @@ PQC_SCORING_CONFIG: dict = {
             "max_deduction": 3,
         },
         "cert_metadata_unknown": {
-            "label": "Certificate key size or signature algorithm not reported by the API",
+            "label": "Certificate signature algorithm not reported by the API",
             "description": (
-                "This TMOS version's sys/crypto/cert or sys/crypto/key object "
-                "did not expose keySize and/or signatureAlgorithm fields, so "
-                "key-strength/signature posture for this certificate could "
-                "not be evaluated. Signature algorithm in particular is not "
-                "exposed by sys/crypto/cert on a confirmed live 17.5.1.5 "
-                "device — this is expected, not a bug, on that version."
+                "sys/crypto/cert does not expose a signatureAlgorithm field "
+                "on a confirmed live 17.5.1.5 device — this is expected, not "
+                "a bug, on that version, and is the normal case for this "
+                "finding. Key size is sourced from the separate sys/crypto/key "
+                "object and is almost always available even when signature "
+                "algorithm isn't; it's only also missing here if that key "
+                "object itself couldn't be resolved."
             ),
             "remediation": (
                 "Verify this certificate's key size and signature algorithm "
